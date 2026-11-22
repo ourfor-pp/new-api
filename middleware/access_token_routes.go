@@ -210,6 +210,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// router/authz-router.go
 	"GET /api/authz/catalog": accessTokenScopeRule("user:read"),
 
+	"POST /api/token/:id/credits":              accessTokenScopeRule("token_credit:write"),
+	"GET /api/token/:id/credits/:operation_id": accessTokenScopeRule("token_credit:read"),
 	// router/api-router.go: /api/token
 	"GET /api/token/":            accessTokenScopeRule("api_key:read"),
 	"GET /api/token/search":      accessTokenScopeRule("api_key:read"),

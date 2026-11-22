@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -1014,4 +1015,34 @@ func verifyAPITokenAudit(t *testing.T) {
 		require.NoError(t, model.DB.Model(&model.Token{}).Where("name = ?", "audit-down").Count(&count).Error)
 		assert.EqualValues(t, 1, count)
 	})
+}
+
+func TestTokenCreditHTTPContract(t *testing.T) {
+	db := openTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.TokenCredit{}))
+	token := model.Token{UserId: 7, Key: "credit-http-target", Status: common.TokenStatusEnabled, RemainQuota: 100, UsedQuota: 30, ExpiredTime: -1}
+	require.NoError(t, db.Create(&token).Error)
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("id", 7); c.Next() })
+	engine.POST("/token/:id/credits", CreateTokenCredit)
+	engine.GET("/token/:id/credits/:operation_id", GetTokenCredit)
+	payload := fmt.Sprintf(`{"operation_id":"http_purchase","quota_delta":"100","expected_token_fingerprint":"%x"}`, sha256.Sum256([]byte(token.Key)))
+	for i := range 2 {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", fmt.Sprintf("/token/%d/credits", token.Id), strings.NewReader(payload))
+		r.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(w, r)
+		expected := http.StatusCreated
+		if i > 0 {
+			expected = http.StatusOK
+		}
+		require.Equal(t, expected, w.Code, w.Body.String())
+		require.NotContains(t, w.Body.String(), token.Key)
+	}
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("POST", fmt.Sprintf("/token/%d/credits", token.Id), strings.NewReader(`{"operation_id":"invalid","quota_delta":"-1"}`)))
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest("GET", fmt.Sprintf("/token/%d/credits/http_purchase", token.Id), nil))
+	require.Equal(t, http.StatusOK, w.Code)
 }

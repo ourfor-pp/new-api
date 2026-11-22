@@ -194,6 +194,9 @@ func RefundUserQuotaReservation(id int, quota int) error {
 // RefundTokenQuotaReservation has the same completion and single-call contract
 // as RefundUserQuotaReservation, including the token's used-quota accounting.
 func RefundTokenQuotaReservation(id int, key string, quota int) error {
+	barrier := tokenQuotaBarrier(id)
+	barrier.Lock()
+	defer barrier.Unlock()
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
@@ -258,6 +261,9 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 // TryReserveTokenQuota atomically checks and deducts a token quota. Unlimited
 // tokens skip the balance check but still update remain/used accounting.
 func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, error) {
+	barrier := tokenQuotaBarrier(id)
+	barrier.Lock()
+	defer barrier.Unlock()
 	if quota < 0 {
 		return false, errors.New("quota cannot be negative")
 	}
@@ -265,7 +271,12 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 		return true, nil
 	}
 	if unlimited {
-		return true, DecreaseTokenQuota(id, key, quota)
+		if common.RedisEnabled {
+			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
+				return false, err
+			}
+		}
+		return true, persistTokenQuotaDelta(id, -quota)
 	}
 	if !common.RedisEnabled {
 		return reserveTokenQuotaDB(id, quota)
@@ -273,7 +284,7 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 
 	result, err := cacheTryReserveTokenQuota(id, key, int64(quota))
 	if err == nil && result == cacheQuotaMiss {
-		if _, hydrateErr := GetTokenByKey(key, true); hydrateErr == nil {
+		if _, hydrateErr := getTokenByKey(key, true); hydrateErr == nil {
 			result, err = cacheTryReserveTokenQuota(id, key, int64(quota))
 		}
 	}

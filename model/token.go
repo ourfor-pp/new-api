@@ -7,7 +7,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
 )
 
@@ -31,7 +30,8 @@ type Token struct {
 	AutoGroups         string         `json:"-" gorm:"type:text"`
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
 	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
-	AllowUserQuotaQuery bool `json:"allow_user_quota_query"`
+	AllowUserQuotaQuery bool  `json:"allow_user_quota_query"`
+	CreditRevision      int64 `json:"credit_revision,string" gorm:"not null;default:0"`
 }
 
 func (token *Token) GetAutoGroups() ([]string, error) {
@@ -279,7 +279,24 @@ func GetTokenById(id int) (*Token, error) {
 	return &token, err
 }
 
-func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
+func GetTokenByKey(key string, fromDB bool) (*Token, error) {
+	// 热缓存是 Redis 的原子快照；只有冷缓存初始化需要阻止同令牌并发消费。
+	if !fromDB && common.RedisEnabled {
+		if token, err := cacheGetTokenByKey(key); err == nil {
+			return token, nil
+		}
+	}
+	var identity Token
+	if err := DB.Select("id").Where(commonKeyCol+" = ?", key).First(&identity).Error; err != nil {
+		return nil, err
+	}
+	barrier := tokenQuotaBarrier(identity.Id)
+	barrier.Lock()
+	defer barrier.Unlock()
+	return getTokenByKey(key, fromDB)
+}
+
+func getTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	if !fromDB && common.RedisEnabled {
 		// Try Redis first
 		token, err := cacheGetTokenByKey(key)
@@ -287,6 +304,11 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 			return token, nil
 		}
 		// Don't return error - fall through to DB
+	}
+	if common.RedisEnabled {
+		if err = flushTokenQuotaBatchByKey(key); err != nil {
+			return nil, err
+		}
 	}
 	token = &Token{}
 	if err = DB.Where(commonKeyCol+" = ?", key).First(token).Error; err != nil {
@@ -310,6 +332,9 @@ func (token *Token) Insert() error {
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
 func (token *Token) Update() (err error) {
+	barrier := tokenQuotaBarrier(token.Id)
+	barrier.Lock()
+	defer barrier.Unlock()
 	// 写库前失效缓存并设置 fence，防止并发读者把过期快照重新写回缓存。
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
@@ -320,6 +345,9 @@ func (token *Token) Update() (err error) {
 }
 
 func (token *Token) SelectUpdate() (err error) {
+	barrier := tokenQuotaBarrier(token.Id)
+	barrier.Lock()
+	defer barrier.Unlock()
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before status update: %s", cacheErr.Error()))
 	}
@@ -328,6 +356,9 @@ func (token *Token) SelectUpdate() (err error) {
 }
 
 func (token *Token) Delete() (err error) {
+	barrier := tokenQuotaBarrier(token.Id)
+	barrier.Lock()
+	defer barrier.Unlock()
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before delete: %s", cacheErr.Error()))
 	}
@@ -378,17 +409,20 @@ func DeleteTokenById(id int, userId int) (err error) {
 }
 
 func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
+	barrier := tokenQuotaBarrier(tokenId)
+	barrier.Lock()
+	defer barrier.Unlock()
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
 	if common.RedisEnabled {
-		gopool.Go(func() {
+		func() {
 			// 守卫式增量：哈希不存在时跳过，由下次读取从数据库水合，
 			// 绝不创建只有配额字段的残缺哈希。
 			if _, err := cacheApplyTokenQuotaDelta(tokenId, key, int64(quota)); err != nil {
 				common.SysLog(common.LogText("failed to increase token quota: %s", err.Error()))
 			}
-		})
+		}()
 	}
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
@@ -409,15 +443,18 @@ func increaseTokenQuota(id int, quota int) (err error) {
 }
 
 func DecreaseTokenQuota(id int, key string, quota int) (err error) {
+	barrier := tokenQuotaBarrier(id)
+	barrier.Lock()
+	defer barrier.Unlock()
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
 	if common.RedisEnabled {
-		gopool.Go(func() {
+		func() {
 			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
 				common.SysLog(common.LogText("failed to decrease token quota: %s", err.Error()))
 			}
-		})
+		}()
 	}
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)

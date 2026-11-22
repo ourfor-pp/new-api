@@ -81,6 +81,25 @@ func batchUpdate() {
 	common.SysLog(common.LogText("batch update started"))
 	stores := make([]map[int]int, BatchUpdateTypeCount)
 	for i := range BatchUpdateTypeCount {
+		if i == BatchUpdateTypeTokenQuota {
+			// 队列项一直保留到该令牌成功落库，冷缓存恢复可同时看见等待项。
+			batchUpdateLocks[i].Lock()
+			ids := make([]int, 0, len(batchUpdateStores[i]))
+			for id := range batchUpdateStores[i] {
+				ids = append(ids, id)
+			}
+			batchUpdateLocks[i].Unlock()
+			for _, id := range ids {
+				barrier := tokenQuotaBarrier(id)
+				barrier.Lock()
+				if err := flushTokenQuotaBatch(id); err != nil {
+					common.SysError(common.LogText("failed to batch update token quota: %s", err.Error()))
+				}
+				barrier.Unlock()
+			}
+			stores[i] = map[int]int{}
+			continue
+		}
 		batchUpdateLocks[i].Lock()
 		stores[i] = batchUpdateStores[i]
 		batchUpdateStores[i] = make(map[int]int)

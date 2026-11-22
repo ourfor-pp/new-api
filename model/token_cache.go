@@ -62,6 +62,7 @@ func cacheInitToken(token Token) (int, error) {
 		allowIps = *token.AllowIps
 	}
 	const script = `
+if tonumber(redis.call('GET',KEYS[3]) or '0') > tonumber(ARGV[19]) then return 0 end
 if redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
 end
@@ -75,12 +76,12 @@ redis.call('HSET', KEYS[1],
   'UnlimitedQuota', ARGV[8], 'ModelLimitsEnabled', ARGV[9], 'ModelLimits', ARGV[10],
   'AllowIps', ARGV[11], 'Group', ARGV[12], 'CrossGroupRetry', ARGV[13],
   'AutoGroups', ARGV[14], 'RemainQuota', ARGV[15], 'UsedQuota', ARGV[16],
-  'AllowUserQuotaQuery', ARGV[17])
+  'AllowUserQuotaQuery', ARGV[17], 'CreditRevision', ARGV[19])
 redis.call('EXPIRE', KEYS[1], ARGV[18])
 return 1`
 
 	return common.RDB.Eval(context.Background(), script, []string{
-		getTokenCacheKey(token.Key), getTokenCacheFenceKey(token.Key),
+		getTokenCacheKey(token.Key), getTokenCacheFenceKey(token.Key), getTokenCreditRevisionKey(token.Key),
 	},
 		token.Id, token.UserId, token.Status, token.Name,
 		token.CreatedTime, token.AccessedTime, token.ExpiredTime,
@@ -88,7 +89,7 @@ return 1`
 		token.ModelLimits, allowIps, token.Group, strconv.FormatBool(token.CrossGroupRetry),
 		token.AutoGroups, token.RemainQuota, token.UsedQuota,
 		strconv.FormatBool(token.AllowUserQuotaQuery),
-		tokenCacheTTLSeconds(),
+		tokenCacheTTLSeconds(), token.CreditRevision,
 	).Int()
 }
 
