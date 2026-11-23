@@ -2,7 +2,7 @@
 
 ## 文档定位
 
-本文记录 SXH Fork 当前 rc.45 稳定线的定制能力、维护边界和状态，并保留 rc.22 历史记录。长期编码规则放在根目录 `AGENTS.md`，可执行流程放在 `.agents/skills/`，客户端调用说明放在 `docs/volc-speech-client.md`。
+本文记录 SXH Fork 当前 rc.51 运行线的定制能力、维护边界和状态，并保留 rc.45 / rc.22 历史记录。长期编码规则放在根目录 `AGENTS.md`，可执行流程放在 `.agents/skills/`，客户端调用说明放在 `docs/volc-speech-client.md`。
 
 本文不保存主机地址、密钥、Token、数据库内容或渠道凭据。线上状态会变化，生产事实必须在操作前重新核实。
 
@@ -10,8 +10,8 @@
 
 - 官方上游：`QuantumNous/new-api`，本地 remote 为 `upstream`，只读。
 - SXH Fork：`ourfor-pp/new-api`，本地 remote 为 `origin`。
-- 当前上游基线：标签 `v1.0.0-rc.45`，提交 `6cf0d90b5`。
-- 当前定制稳定线：`sxh/rc45`（原 `upgrade/rc40-validation`）；`sxh/rc22` 保留为历史稳定线。
+- 当前运行版本上游基线：标签 `v1.0.0-rc.51`，提交 `c9c6da278`。
+- 当前运行线：`sxh/rc51`，已部署，尚未推送本轮提交。原 `sxh/rc45`（原 `upgrade/rc40-validation`）与 `sxh/rc22` 保留，不重写。
 - 上游同步、分支和 PR 流程：使用 `$manage-new-api-fork`。
 - 生产诊断、发布和回滚：使用 `$operate-new-api-production`。
 
@@ -65,6 +65,8 @@
 以上表格为 rc.22 历史提交；当前稳定线以 `git log v1.0.0-rc.45..sxh/rc45` 为准。
 
 ## 当前版本状态
+
+- 2026-11-23 15:33（北京时间）：已上线 `1.0.0-rc.51-sxh.2-79e279aa9`，生产自动迁移、公开健康、Manager 实际读取、真实最小 TTS→ASR 和计费/隐私验收通过，临时令牌已删除。旧实例停止至新服务健康 27.234 秒，没有回滚；切换窗口 53 次 502（49 次页面请求、4 次模型请求），恢复后观察未见持续 5xx。原配置、价格、活动插件及挂载保持，Manager、影子 Manager、Nginx 未重启。旧 rc.45 回滚镜像、Compose 与已验证备份保留。最终回执为 `deployed_and_validated`，本轮 Git 未推送；精确证据和前述验证边界见 [升级验证记录](upgrades/rc40-validation.md)。以下等待记录仅代表当时阶段。
 
 - 2026-11-23 14:14（北京时间）：用户已明确授权 `rc.51-sxh.2` 择机上线及生产自动迁移，当前发布任务已启动，最多等待 24 小时的连续空窗。本记录时仍有业务活动，尚未切换；新备份完整性和哈希通过。只重建 new-api，健康或核心验收失败回 rc.45，不自动恢复数据库；自动真实最小 TTS→ASR、临时令牌清理和只读收尾审计已接入。任务状态、实际切换及最终结果以受限发布目录的 `job-state.json` / `finish-state.json` / `receipt.json` 为准，不以“任务启动”代替上线成功。流程、首次日志监控超时修订及脱敏状态工具见 [升级验证记录](upgrades/rc40-validation.md)。
 
