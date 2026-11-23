@@ -277,8 +277,7 @@ type callMedia struct {
 	media   []inlineMedia
 	form    *formBody
 	// files are the contents of the form's files, read on first use.
-	files    [][]byte
-	filesErr error
+	files map[int][]byte
 	// listed is set when the hook listed the attachments.
 	listed      bool
 	attachments []jsplugin.Attachment
@@ -305,22 +304,6 @@ func parseMediaRef(ref string) (int, bool) {
 	return index, err == nil && index >= 0 && strconv.Itoa(index) == digits
 }
 
-func (m *callMedia) readFiles() {
-	if m.files != nil || m.filesErr != nil || m.form == nil || len(m.form.files) == 0 {
-		return
-	}
-	files := make([][]byte, len(m.form.files))
-	for index, file := range m.form.files {
-		content, err := m.form.fileContent(file)
-		if err != nil {
-			m.filesErr = err
-			return
-		}
-		files[index] = content
-	}
-	m.files = files
-}
-
 // item returns the media ref names.
 func (m *callMedia) item(ref string) (mediaItem, bool) {
 	index, ok := parseMediaRef(ref)
@@ -335,8 +318,15 @@ func (m *callMedia) item(ref string) (mediaItem, bool) {
 	if m.form == nil || index >= len(m.form.files) {
 		return mediaItem{}, false
 	}
-	if m.readFiles(); m.files == nil {
-		return mediaItem{}, false
+	if m.files == nil {
+		m.files = map[int][]byte{}
+	}
+	if _, read := m.files[index]; !read {
+		content, err := m.form.fileContent(m.form.files[index])
+		if err != nil {
+			return mediaItem{}, false
+		}
+		m.files[index] = content
 	}
 	file := m.form.files[index]
 	mime := file.mime
@@ -344,6 +334,20 @@ func (m *callMedia) item(ref string) (mediaItem, bool) {
 		mime = typeByExtension(file.filename)
 	}
 	return mediaItem{mime: mime, filename: file.filename, raw: m.files[index]}, true
+}
+
+// formFile resolves multipart metadata without reading its payload.
+func (m *callMedia) formFile(ref string) (formFile, bool) {
+	index, ok := parseMediaRef(ref)
+	index -= len(m.media)
+	if !ok || m.form == nil || index < 0 || index >= len(m.form.files) {
+		return formFile{}, false
+	}
+	file := m.form.files[index]
+	if file.mime == "" || file.mime == "application/octet-stream" {
+		file.mime = typeByExtension(file.filename)
+	}
+	return file, true
 }
 
 func typeByExtension(filename string) string {
@@ -387,10 +391,12 @@ func (m *callMedia) Attachments() []jsplugin.Attachment {
 	}
 	if m.form != nil {
 		for index, file := range m.form.files {
-			if item, ok := m.item(mediaRef(len(m.media) + index)); ok {
-				m.attachments = append(m.attachments, jsplugin.Attachment{Ref: mediaRef(len(m.media) + index), Kind: mediaKind(item.mime, item.filename),
-					Mime: item.mime, Size: item.size(), Filename: file.filename, Path: file.name})
+			mime := file.mime
+			if mime == "" || mime == "application/octet-stream" {
+				mime = typeByExtension(file.filename)
 			}
+			m.attachments = append(m.attachments, jsplugin.Attachment{Ref: mediaRef(len(m.media) + index), Kind: mediaKind(mime, file.filename),
+				Mime: mime, Size: file.size, Filename: file.filename, Path: file.name})
 		}
 	}
 	return m.attachments
@@ -475,6 +481,9 @@ func (m *callMedia) addReference(kind, mime, url, filename, pointer string) {
 
 // Media describes the media ref names.
 func (m *callMedia) Media(ref string) (jsplugin.MediaInfo, bool) {
+	if file, ok := m.formFile(ref); ok && mediaKind(file.mime, file.filename) != "image" {
+		return jsplugin.MediaInfo{Kind: mediaKind(file.mime, file.filename), Mime: file.mime, Size: file.size, Filename: file.filename}, true
+	}
 	item, ok := m.item(ref)
 	if !ok {
 		return jsplugin.MediaInfo{}, false
@@ -494,6 +503,10 @@ func (m *callMedia) Media(ref string) (jsplugin.MediaInfo, bool) {
 // MediaText reads the text of the media ref names: once per request, at
 // most maxChars UTF-16 code units of it.
 func (m *callMedia) MediaText(ctx context.Context, ref string, maxChars int) (jsplugin.MediaText, bool) {
+	if file, ok := m.formFile(ref); ok && textFormat(file.mime, file.filename) == "" {
+		m.mark(ref, attachmentUnchecked, uncheckedUnsupported)
+		return jsplugin.MediaText{Unchecked: uncheckedUnsupported}, true
+	}
 	item, ok := m.item(ref)
 	if !ok {
 		return jsplugin.MediaText{}, false
@@ -610,8 +623,8 @@ func (m *callMedia) record() ([]relaycommon.RequestPluginAttachment, int) {
 			return cmp.Compare(first, second)
 		})
 		for _, ref := range order {
-			if item, ok := m.item(ref); ok {
-				add(mediaKind(item.mime, item.filename), item.mime, ref, false)
+			if info, ok := m.Media(ref); ok {
+				add(info.Kind, info.Mime, ref, false)
 			}
 		}
 	}

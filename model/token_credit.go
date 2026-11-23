@@ -168,55 +168,7 @@ func GetTokenCredit(ctx context.Context, owner, tokenID int, operationID string)
 
 func syncTokenCredit(ctx context.Context, op *TokenCredit) error {
 	if common.RedisEnabled {
-		var token Token
-		// 软删除也保留历史入账回执；不复活其缓存或权限。
-		if err := DB.WithContext(ctx).Unscoped().Where("id = ? AND user_id = ?", op.TokenID, op.UserID).First(&token).Error; err != nil {
-			return err
-		}
-		if token.DeletedAt.Valid {
-			return ErrTokenCreditConflict
-		}
-		pending := []TokenCredit{}
-		if err := DB.WithContext(ctx).Where("token_id = ? AND credit_revision <= ?", op.TokenID, op.CreditRevision).Order("credit_revision").Find(&pending).Error; err != nil {
-			return err
-		}
-		// 冷缓存须先持久化尚未完成的消费，旧数据库读取不得回填。
-		if exists, e := common.RDB.Exists(ctx, getTokenCacheKey(token.Key)).Result(); e != nil {
-			return e
-		} else if exists == 0 {
-			if e = flushTokenQuotaBatch(token.Id); e != nil {
-				return e
-			}
-			if e = DB.WithContext(ctx).Where("id = ?", token.Id).First(&token).Error; e != nil {
-				return e
-			}
-			if _, e = cacheInitToken(token); e != nil {
-				return e
-			}
-		}
-		const script = `
-if redis.call('EXISTS',KEYS[1]) == 0 then return -1 end
-local revision=tonumber(redis.call('HGET',KEYS[1],'CreditRevision') or '0')
-local target=tonumber(ARGV[1])
-if revision >= target then redis.call('SET',KEYS[2],revision); return 1 end
-if revision + 1 ~= target then return -2 end
-redis.call('HINCRBY',KEYS[1],'RemainQuota',ARGV[2])
-redis.call('HSET',KEYS[1],'CreditRevision',ARGV[1])
-if ARGV[5] == 'false' and tonumber(redis.call('HGET',KEYS[1],'RemainQuota') or '0') > 0 and tonumber(redis.call('HGET',KEYS[1],'Status') or '0') == tonumber(ARGV[3]) then redis.call('HSET',KEYS[1],'Status',ARGV[4]) end
-redis.call('SET',KEYS[2],ARGV[1])
-return 1`
-		for _, credit := range pending {
-			result, e := common.RDB.Eval(ctx, script, []string{getTokenCacheKey(token.Key), getTokenCreditRevisionKey(token.Key)}, credit.CreditRevision, credit.QuotaDelta, common.TokenStatusExhausted, common.TokenStatusEnabled, strconv.FormatBool(credit.Administrative)).Int()
-			if e != nil {
-				return e
-			}
-			if result != 1 {
-				return errors.New("充值缓存等待同步")
-			}
-		}
-		// Refresh signed metadata after changing the revision/status; retain
-		// Redis quota counters, including concurrent consumption.
-		if _, err := cacheInitToken(token); err != nil {
+		if err := syncTokenCreditCache(ctx, op); err != nil {
 			return err
 		}
 	}
@@ -227,6 +179,68 @@ return 1`
 	}
 	op.Status = "completed"
 	op.CompletedAt = &now
+	return nil
+}
+
+// syncTokenCreditCache reconciles a persisted credit with its active token cache.
+func syncTokenCreditCache(ctx context.Context, op *TokenCredit) error {
+	var token Token
+	// 软删除也保留历史入账回执；不复活其缓存或权限。
+	if err := DB.WithContext(ctx).Unscoped().Where("id = ? AND user_id = ?", op.TokenID, op.UserID).First(&token).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// A purged target has no active token cache to reconcile.
+			return nil
+		}
+		return err
+	}
+	if token.DeletedAt.Valid {
+		// Deletion may have happened during a Redis outage. Restore its fence
+		// before clearing the hash so delayed readers cannot republish it.
+		return invalidateTokenCacheForMutation(token.Key)
+	}
+	pending := []TokenCredit{}
+	if err := DB.WithContext(ctx).Where("token_id = ? AND credit_revision <= ?", op.TokenID, op.CreditRevision).Order("credit_revision").Find(&pending).Error; err != nil {
+		return err
+	}
+	// 冷缓存须先持久化尚未完成的消费，旧数据库读取不得回填。
+	if exists, e := common.RDB.Exists(ctx, getTokenCacheKey(token.Key)).Result(); e != nil {
+		return e
+	} else if exists == 0 {
+		if e = flushTokenQuotaBatch(token.Id); e != nil {
+			return e
+		}
+		if e = DB.WithContext(ctx).Where("id = ?", token.Id).First(&token).Error; e != nil {
+			return e
+		}
+		if _, e = cacheInitToken(token); e != nil {
+			return e
+		}
+	}
+	const script = `
+if redis.call('EXISTS',KEYS[1]) == 0 then return -1 end
+local revision=tonumber(redis.call('HGET',KEYS[1],'CreditRevision') or '0')
+local target=tonumber(ARGV[1])
+if revision >= target then redis.call('SET',KEYS[2],revision); return 1 end
+if revision + 1 ~= target then return -2 end
+redis.call('HINCRBY',KEYS[1],'RemainQuota',ARGV[2])
+redis.call('HSET',KEYS[1],'CreditRevision',ARGV[1])
+if ARGV[5] == 'false' and tonumber(redis.call('HGET',KEYS[1],'RemainQuota') or '0') > 0 and tonumber(redis.call('HGET',KEYS[1],'Status') or '0') == tonumber(ARGV[3]) then redis.call('HSET',KEYS[1],'Status',ARGV[4]) end
+redis.call('SET',KEYS[2],ARGV[1])
+return 1`
+	for _, credit := range pending {
+		result, e := common.RDB.Eval(ctx, script, []string{getTokenCacheKey(token.Key), getTokenCreditRevisionKey(token.Key)}, credit.CreditRevision, credit.QuotaDelta, common.TokenStatusExhausted, common.TokenStatusEnabled, strconv.FormatBool(credit.Administrative)).Int()
+		if e != nil {
+			return e
+		}
+		if result != 1 {
+			return errors.New("充值缓存等待同步")
+		}
+	}
+	// Refresh signed metadata after changing the revision/status; retain
+	// Redis quota counters, including concurrent consumption.
+	if _, err := cacheInitToken(token); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -252,19 +266,24 @@ func InitTokenCreditRecovery() {
 	go func() {
 		for {
 			time.Sleep(5 * time.Second)
-			var pending []TokenCredit
-			if DB.Where("status = ?", "cache_pending").Order("id").Limit(100).Find(&pending).Error == nil {
-				for i := range pending {
-					barrier := tokenQuotaBarrier(pending[i].TokenID)
-					barrier.Lock()
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					_ = syncTokenCredit(ctx, &pending[i])
-					cancel()
-					barrier.Unlock()
-				}
-			}
+			recoverPendingTokenCredits()
 		}
 	}()
+}
+
+func recoverPendingTokenCredits() {
+	var pending []TokenCredit
+	if DB.Where("status = ?", "cache_pending").Order("id").Limit(100).Find(&pending).Error != nil {
+		return
+	}
+	for i := range pending {
+		barrier := tokenQuotaBarrier(pending[i].TokenID)
+		barrier.Lock()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = syncTokenCredit(ctx, &pending[i])
+		cancel()
+		barrier.Unlock()
+	}
 }
 
 // 调用方已持有对应令牌的同步锁，冷缓存读取前先合并尚未落库的消费。

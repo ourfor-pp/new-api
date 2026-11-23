@@ -4,17 +4,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
-	"os"
-	"sync"
-	"testing"
-	"time"
 )
 
 func TestTokenCreditDatabaseMatrix(t *testing.T) {
@@ -330,6 +332,90 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 
 				})
 			}
+			t.Run("deleted_credit_rejects_delayed_cache", func(t *testing.T) {
+				resetBatchUpdateTestState(t)
+				common.BatchUpdateEnabled = false
+				redisServer := useUserCacheMiniRedis(t)
+				deleted := Token{UserId: 7, Key: "delayed-reader-test-key", Status: common.TokenStatusEnabled, RemainQuota: 100, ExpiredTime: -1, CreditRevision: 1}
+				require.NoError(t, db.Create(&deleted).Error)
+				_, err := cacheInitToken(deleted)
+				require.NoError(t, err)
+				receipt := TokenCredit{UserID: 7, OperationID: "delete-outage", TokenID: deleted.Id, CreditRevision: 1, QuotaDelta: 1, DBApplied: true, Status: "cache_pending"}
+				require.NoError(t, db.Create(&receipt).Error)
+				// A different node read this committed snapshot before deletion.
+				delayed := deleted
+				redisServer.SetError("ERR simulated outage")
+				require.NoError(t, deleted.Delete())
+				require.Error(t, syncTokenCredit(context.Background(), &receipt))
+				var stored TokenCredit
+				require.NoError(t, db.First(&stored, receipt.ID).Error)
+				assert.Equal(t, "cache_pending", stored.Status)
+				redisServer.SetError("")
+				require.NoError(t, syncTokenCredit(context.Background(), &receipt))
+				_, err = ValidateUserToken(deleted.Key)
+				require.ErrorIs(t, err, ErrTokenInvalid)
+				// Its delayed publication must not resurrect the revoked credential.
+				_, err = cacheInitToken(delayed)
+				require.NoError(t, err)
+				_, err = ValidateUserToken(deleted.Key)
+				require.ErrorIs(t, err, ErrTokenInvalid)
+				redisServer.FastForward(time.Duration(tokenCacheFenceSeconds+1) * time.Second)
+				_, err = ValidateUserToken(deleted.Key)
+				require.ErrorIs(t, err, ErrTokenInvalid)
+				require.NoError(t, db.First(&stored, receipt.ID).Error)
+				assert.Equal(t, "completed", stored.Status)
+			})
+			t.Run("recovery_after_token_deletion", func(t *testing.T) {
+				resetBatchUpdateTestState(t)
+				common.BatchUpdateEnabled = false
+				redisServer := useUserCacheMiniRedis(t)
+				deleted := Token{UserId: 7, Key: "deleted-credit", Status: common.TokenStatusEnabled, RemainQuota: 100, UsedQuota: 9, ExpiredTime: -1, CreditRevision: 100}
+				require.NoError(t, db.Create(&deleted).Error)
+				_, err := cacheInitToken(deleted)
+				require.NoError(t, err)
+				// Fill one recovery batch with receipts left during a cache outage.
+				var oldCredits []TokenCredit
+				for revision := range 100 {
+					oldCredits = append(oldCredits, TokenCredit{UserID: 7, OperationID: fmt.Sprintf("deleted-%d", revision), TokenID: deleted.Id, CreditRevision: int64(revision + 1), QuotaDelta: 1, DBApplied: true, Status: "cache_pending"})
+				}
+				require.NoError(t, db.Create(&oldCredits).Error)
+				require.NoError(t, db.Delete(&deleted).Error)
+				purged := Token{UserId: 7, Key: "purged-credit", CreditRevision: 1}
+				require.NoError(t, db.Create(&purged).Error)
+				purgedCredit := TokenCredit{UserID: 7, OperationID: "purged", TokenID: purged.Id, CreditRevision: 1, QuotaDelta: 1, DBApplied: true, Status: "cache_pending"}
+				require.NoError(t, db.Create(&purgedCredit).Error)
+				require.NoError(t, db.Unscoped().Delete(&purged).Error)
+				healthy := Token{UserId: 7, Key: "healthy-credit", Status: common.TokenStatusEnabled, RemainQuota: 42, UsedQuota: 7, ExpiredTime: -1, CreditRevision: 1}
+				require.NoError(t, db.Create(&healthy).Error)
+				healthyCredit := TokenCredit{UserID: 7, OperationID: "healthy", TokenID: healthy.Id, CreditRevision: 1, QuotaDelta: 1, DBApplied: true, Status: "cache_pending"}
+				require.NoError(t, db.Create(&healthyCredit).Error)
+				redisServer.SetError("ERR unavailable")
+				require.Error(t, syncTokenCredit(context.Background(), &oldCredits[0]))
+				redisServer.SetError("")
+				for range 2 {
+					recoverPendingTokenCredits()
+				}
+				for _, receipt := range []TokenCredit{oldCredits[0], purgedCredit, healthyCredit} {
+					var stored TokenCredit
+					require.NoError(t, db.First(&stored, receipt.ID).Error)
+					assert.Equal(t, "completed", stored.Status)
+					assert.True(t, stored.DBApplied)
+					assert.NotNil(t, stored.CompletedAt)
+				}
+				var pending int64
+				require.NoError(t, db.Model(&TokenCredit{}).Where("status = ?", "cache_pending").Count(&pending).Error)
+				assert.Zero(t, pending)
+				assert.False(t, redisServer.Exists(getTokenCacheKey(deleted.Key)), "deleted token caches must be removed")
+				var historical Token
+				require.NoError(t, db.Unscoped().First(&historical, deleted.Id).Error)
+				assert.True(t, historical.DeletedAt.Valid)
+				assert.Equal(t, 100, historical.RemainQuota)
+				assert.Equal(t, 9, historical.UsedQuota)
+				cached, err := cacheGetTokenByKey(healthy.Key)
+				require.NoError(t, err)
+				assert.Equal(t, 42, cached.RemainQuota, "recovery must not apply the persisted credit twice")
+				assert.Equal(t, 7, cached.UsedQuota)
+			})
 		})
 	}
 }

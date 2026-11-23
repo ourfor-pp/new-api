@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"errors"
+
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
@@ -10,6 +12,7 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -19,15 +22,31 @@ import (
 // boundary. Each owns its billing session and refunds a failed reservation
 // before the next channel is selected. A durable task never crosses this boundary.
 type imageChannelAttempt struct {
-	remaining int
-	index     int
-	retry     bool
-	err       *types.NewAPIError
-	taskErr   *dto.TaskError
+	remaining     int
+	index         int
+	retry         bool
+	err           *types.NewAPIError
+	taskErr       *dto.TaskError
+	info          *relaycommon.RelayInfo
+	ingressSteps  []relaycommon.RequestPluginStep
+	ingressRecord []relaycommon.RequestPluginRecord
 }
 
 func RelayImageChannels(c *gin.Context) {
 	modelName := c.GetString("original_model")
+	var attempt imageChannelAttempt
+	_, ingressSteps, ingressRecord, ingressErr := requestplugin.SubmitIngress(c, types.RelayFormatOpenAIImage, modelName)
+	defer func() {
+		requestplugin.Report(c, types.RelayFormatOpenAIImage, attempt.info, ingressRecord, attempt.err)
+	}()
+	if ingressErr != nil {
+		attempt.err = ingressErr
+		ingress := &relaycommon.RelayInfo{}
+		ingress.SetRequestPluginIngress(ingressSteps, ingressRecord)
+		service.RecordRelayErrorLog(c, 0, ingressErr, ingress)
+		respondPluginProtocolError(c, ingressErr.StatusCode, string(ingressErr.GetErrorCode()), ingressErr.Error())
+		return
+	}
 	retryParam := &service.RetryParam{
 		Ctx: c, ModelName: modelName,
 		TokenGroup:  common.GetContextKeyString(c, constant.ContextKeyTokenGroup),
@@ -38,13 +57,16 @@ func RelayImageChannels(c *gin.Context) {
 	}
 	originalHeaders := c.Request.Header.Clone()
 	originalLength := c.Request.ContentLength
-	var attempt imageChannelAttempt
 	for index := 0; retryParam.GetRetry() <= common.RetryTimes; index++ {
 		// Native multipart conversion may replace the boundary in Content-Type.
 		// Every provider must decode the original body with its original headers.
 		c.Request.Header = originalHeaders.Clone()
 		c.Request.ContentLength = originalLength
-		attempt = imageChannelAttempt{index: index}
+		attempt = imageChannelAttempt{index: index, ingressSteps: ingressSteps, ingressRecord: ingressRecord}
+		if _, err := requestplugin.RestoreTaskRequest(c); err != nil {
+			attempt.err = err
+			break
+		}
 		if index > 0 {
 			channel, _, selectErr := service.SelectChannelForRequest(c, modelName, retryParam)
 			if selectErr != nil {
@@ -52,6 +74,7 @@ func RelayImageChannels(c *gin.Context) {
 				if selectErr.MessageID != "" {
 					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
 				}
+				attempt.err = types.NewErrorWithStatusCode(errors.New(message), selectErr.Code, selectErr.StatusCode)
 				respondPluginProtocolError(c, selectErr.StatusCode, string(selectErr.Code), message)
 				return
 			}

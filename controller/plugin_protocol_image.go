@@ -48,7 +48,14 @@ func serveTaskPluginImageAttempt(c *gin.Context, pinned pluginruntime.PinnedEndp
 	// The request plugins' report hooks receive the submission once the
 	// client has the response.
 	defer func() {
-		requestplugin.Report(c, types.RelayFormatTask, relayInfo, nil, taskReportError(taskErr))
+		if attempt == nil {
+			requestplugin.Report(c, types.RelayFormatTask, relayInfo, nil, taskReportError(taskErr))
+		} else {
+			attempt.info = relayInfo
+			if taskErr != nil {
+				attempt.err = taskReportError(taskErr)
+			}
+		}
 	}()
 	// DashScope bills the images as soon as it accepts the upstream call. A
 	// client that gives up while the submission is in flight must not cancel

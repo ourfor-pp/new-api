@@ -25,7 +25,9 @@ type formBody struct {
 	// files are the file parts, which hooks reach through utils.attachments.
 	files []formFile
 	// parts counts every part of the body, files included.
-	parts int
+	parts   int
+	storage common.BodyStorage
+	spans   []formSpan
 }
 
 // formFile is a file part with a field name and no transfer encoding; part is
@@ -35,6 +37,7 @@ type formFile struct {
 	name     string
 	filename string
 	mime     string
+	size     int
 }
 
 // formField is a text field: a part with a field name, no file name and
@@ -67,14 +70,20 @@ func readForm(boundary string, raw []byte) (*formBody, []byte, error) {
 		return nil, nil, errFormLayout
 	}
 	form := &formBody{boundary: boundary, raw: raw}
-	reader := multipart.NewReader(bytes.NewReader(raw), boundary)
+	view, err := form.read(bytes.NewReader(raw))
+	return form, view, err
+}
+
+// read builds the hook view without retaining file contents.
+func (form *formBody) read(source io.Reader) ([]byte, error) {
+	reader := multipart.NewReader(source, form.boundary)
 	for ; ; form.parts++ {
 		part, err := reader.NextRawPart()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		switch strings.ToLower(part.Header.Get("Content-Transfer-Encoding")) {
 		case "", "7bit", "8bit", "binary":
@@ -84,7 +93,11 @@ func readForm(boundary string, raw []byte) (*formBody, []byte, error) {
 		}
 		if part.FormName() != "" && part.FileName() != "" {
 			mediaType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
-			form.files = append(form.files, formFile{part: form.parts, name: part.FormName(), filename: part.FileName(), mime: strings.ToLower(mediaType)})
+			size, err := io.Copy(io.Discard, part)
+			if err != nil {
+				return nil, err
+			}
+			form.files = append(form.files, formFile{part: form.parts, name: part.FormName(), filename: part.FileName(), mime: strings.ToLower(mediaType), size: int(size)})
 		}
 		if part.FormName() == "" || part.FileName() != "" {
 			_ = part.Close()
@@ -93,7 +106,7 @@ func readForm(boundary string, raw []byte) (*formBody, []byte, error) {
 		value, err := io.ReadAll(part)
 		_ = part.Close()
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if utf8.Valid(value) {
 			form.fields = append(form.fields, formField{part: form.parts, name: part.FormName(), value: string(value)})
@@ -115,7 +128,7 @@ func readForm(boundary string, raw []byte) (*formBody, []byte, error) {
 		}
 		key, err := common.Marshal(name)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		var value []byte
 		if len(values[name]) == 1 {
@@ -124,14 +137,14 @@ func readForm(boundary string, raw []byte) (*formBody, []byte, error) {
 			value, err = common.Marshal(values[name])
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		view.Write(key)
 		view.WriteByte(':')
 		view.Write(value)
 	}
 	view.WriteByte('}')
-	return form, view.Bytes(), nil
+	return view.Bytes(), nil
 }
 
 // checkFormEffects refuses the effects a form body cannot take: anything
@@ -186,19 +199,7 @@ func (f *formBody) check(before, after []byte) error {
 // view check accepted: the parts whose value did not change, files
 // included, stay byte for byte, in their order and with the same boundary.
 func (f *formBody) rebuild(view []byte) ([]byte, error) {
-	patched := gjson.ParseBytes(view)
-	values := map[int]string{}
-	seen := map[string]int{}
-	for _, field := range f.fields {
-		value := patched.Get(gjson.Escape(field.name))
-		if value.IsArray() {
-			value = value.Array()[seen[field.name]]
-		}
-		seen[field.name]++
-		if value.Str != field.value {
-			values[field.part] = value.Str
-		}
-	}
+	values := f.replacements(view)
 	if len(values) == 0 {
 		return f.raw, nil
 	}
@@ -219,8 +220,38 @@ func (f *formBody) rebuild(view []byte) ([]byte, error) {
 	return append(slices.Clone(f.raw[:first]), rebuilt[len(newline):]...), nil
 }
 
+// replacements maps the changed text parts to their new values.
+func (f *formBody) replacements(view []byte) map[int]string {
+	patched := gjson.ParseBytes(view)
+	values := map[int]string{}
+	seen := map[string]int{}
+	for _, field := range f.fields {
+		value := patched.Get(gjson.Escape(field.name))
+		if value.IsArray() {
+			value = value.Array()[seen[field.name]]
+		}
+		seen[field.name]++
+		if value.Str != field.value {
+			values[field.part] = value.Str
+		}
+	}
+	return values
+}
+
 // fileContent is the content of a file part, a slice of the raw body.
 func (f *formBody) fileContent(file formFile) ([]byte, error) {
+	if f.storage != nil {
+		reader, err := f.storage.NewReader()
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		span := f.spans[file.part]
+		if _, err := io.CopyN(io.Discard, reader, span.start); err != nil {
+			return nil, err
+		}
+		return io.ReadAll(io.LimitReader(reader, span.end-span.start))
+	}
 	_, newline, segments, err := f.segments()
 	if err != nil {
 		return nil, err

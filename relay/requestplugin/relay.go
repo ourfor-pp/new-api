@@ -129,13 +129,9 @@ func TaskAttempt(c *gin.Context, info *relaycommon.RelayInfo) (bool, *types.NewA
 	if plan == nil || plan.submission == nil {
 		return false, nil
 	}
-	changed := false
-	if base := plan.submission.base; base != nil {
-		plan.submission.base = nil
-		if err := replaceStoredBody(c, base); err != nil {
-			return false, storeBodyError(err)
-		}
-		changed = true
+	changed, apiErr := RestoreTaskRequest(c)
+	if apiErr != nil {
+		return false, apiErr
 	}
 	call := attemptCall(c, info)
 	plan.capture(c, call.Group, call.Model, call.Bound)
@@ -157,10 +153,30 @@ func TaskAttempt(c *gin.Context, info *relaycommon.RelayInfo) (bool, *types.NewA
 		return changed, nil
 	}
 	base := read.raw
+	if base == nil {
+		var err error
+		if base, err = read.storage.Bytes(); err != nil {
+			return changed, storeBodyError(err)
+		}
+	}
 	if err := read.replace(c, outcome.Body); err != nil {
 		return changed, storeBodyError(err)
 	}
 	plan.submission.base = base
+	return true, nil
+}
+
+// RestoreTaskRequest removes a previous task channel's late ingress changes.
+// Mixed image retries also call it before decoding an ordinary relay attempt.
+func RestoreTaskRequest(c *gin.Context) (bool, *types.NewAPIError) {
+	plan := planOf(c)
+	if plan == nil || plan.submission == nil || plan.submission.base == nil {
+		return false, nil
+	}
+	if err := replaceStoredBody(c, plan.submission.base); err != nil {
+		return false, storeBodyError(err)
+	}
+	plan.submission.base = nil
 	return true, nil
 }
 
@@ -238,6 +254,13 @@ func readStageBody(c *gin.Context) stageBody {
 	if err != nil {
 		return read
 	}
+	read.storage = storage
+	if boundary != "" && storage.IsDisk() {
+		if form, view, err := readDiskForm(boundary, storage); err == nil {
+			read.body, read.form = view, form
+		}
+		return read
+	}
 	raw, err := storage.Bytes()
 	if err != nil {
 		return read
@@ -259,6 +282,14 @@ func readStageBody(c *gin.Context) stageBody {
 // is, a form view written back into the form body.
 func (b stageBody) replace(c *gin.Context, patched []byte) error {
 	if b.form != nil {
+		if b.form.storage != nil {
+			stored, err := b.form.rebuildStored(patched)
+			if err != nil {
+				return err
+			}
+			setStoredBody(c, stored)
+			return nil
+		}
 		var err error
 		if patched, err = b.form.rebuild(patched); err != nil {
 			return err
@@ -291,6 +322,11 @@ func replaceStoredBody(c *gin.Context, body []byte) error {
 	if err != nil {
 		return err
 	}
+	setStoredBody(c, stored)
+	return nil
+}
+
+func setStoredBody(c *gin.Context, stored common.BodyStorage) {
 	if previous, ok := c.Get(common.KeyBodyStorage); ok {
 		if storage, ok := previous.(common.BodyStorage); ok {
 			_ = storage.Close()
@@ -299,9 +335,8 @@ func replaceStoredBody(c *gin.Context, body []byte) error {
 	c.Set(common.KeyBodyStorage, stored)
 	c.Set(common.KeyRequestBody, nil)
 	c.Request.Body = io.NopCloser(stored)
-	c.Request.ContentLength = int64(len(body))
+	c.Request.ContentLength = stored.Size()
 	c.Request.MultipartForm = nil
-	return nil
 }
 
 // Request runs the request stage of a channel attempt on the client request,

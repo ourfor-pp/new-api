@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -1809,6 +1810,33 @@ func TestTaskSubmissionStages(t *testing.T) {
 	require.Nil(t, apiErr)
 	assert.False(t, changed)
 
+	// Disk-backed multipart submissions also restore the original body after a
+	// channel's late ingress rewrites it, before trying an unbound channel.
+	setInstances(t, `[{"id":"late","name":"Late","plugin":"rp-stages","enabled":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"replace","path":"/prompt","value":"clean"}]}]}}}]`)
+	contentType, raw := testForm(t)
+	stored, err := common.CreateDiskBodyStorageFromReader(bytes.NewReader(raw), 1<<20)
+	require.NoError(t, err)
+	c = newContext("", "default")
+	c.Request.URL.Path = "/v1/videos"
+	c.Request.Header.Set("Content-Type", contentType)
+	c.Set(common.KeyBodyStorage, stored)
+	diskContext := c
+	t.Cleanup(func() {
+		storage, err := common.GetBodyStorage(diskContext)
+		require.NoError(t, err)
+		require.NoError(t, storage.Close())
+	})
+	_, _, _, apiErr = SubmitIngress(c, types.RelayFormatTask, "veo")
+	require.Nil(t, apiErr)
+	changed, apiErr = TaskAttempt(c, info)
+	require.Nil(t, apiErr)
+	assert.True(t, changed)
+	assert.Equal(t, bytes.Replace(raw, []byte("call 555 now"), []byte("clean"), 1), storedBody(t, c))
+	changed, apiErr = TaskAttempt(c, unbound)
+	require.Nil(t, apiErr)
+	assert.True(t, changed)
+	assert.Equal(t, raw, storedBody(t, c))
+
 	// Egress reads the body the task plugin built, as format task, and
 	// returns its bytes.
 	setInstances(t, `[{"id":"final","name":"Final","plugin":"rp-form","enabled":true,"global":true}]`)
@@ -1977,4 +2005,232 @@ func TestMasterSwitchOffKeepsRequestProcessing(t *testing.T) {
 	stored, err := storage.Bytes()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"gpt","messages":[],"patched":true}`, string(stored))
+}
+
+// observedDiskBody detects full-buffer reads of an upload that must stay on disk.
+type observedDiskBody struct {
+	common.BodyStorage
+	materialized int64
+}
+
+func (b *observedDiskBody) Bytes() ([]byte, error) {
+	b.materialized += b.Size()
+	return b.BodyStorage.Bytes()
+}
+
+func TestDiskAudioFormIngress(t *testing.T) {
+	const source = `export const meta = {apiVersion: 1, key: "rp-audio-disk", name: "Audio", version: "1.0.0", author: {name: "Test"}};
+export function ingress(ctx, req) {
+  if (!req.form || ctx.format !== "openai_audio" || req.body.model !== "sxh-asr" || req.body.tag[1] !== "two") throw new Error("wrong form view");
+  const files = utils.attachments();
+  if (files.length !== 2 || files[0].kind !== "audio" || files[0].size !== ctx.config.bytes || files[1].size !== 0) throw new Error("wrong attachments");
+  const info = utils.media(files[0].ref);
+  const text = utils.mediaText(files[0].ref);
+  if (info.kind !== "audio" || info.size !== ctx.config.bytes || text.unchecked !== "unsupported") throw new Error("wrong audio metadata");
+  if (ctx.config.reject) return {action: "reject", code: "blocked", message: "Rejected"};
+  if (ctx.config.patch) return {action: "continue", effects: [{type: "json.patch", ops: [
+    {op: "replace", path: "/prompt", value: ctx.config.prompt || "safe prompt"}, {op: "replace", path: "/tag/1", value: "second"}]}]};
+  return {action: "continue"};
+}`
+	plugin, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+	require.NoError(t, i18n.Init())
+
+	// A binary file without line breaks exercises bounded scanning; a boundary
+	// prefix inside its content must remain a file byte sequence.
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.SetBoundary("audio-boundary"))
+	require.NoError(t, writer.WriteField("model", "sxh-asr"))
+	require.NoError(t, writer.WriteField("prompt", "private prompt"))
+	file, err := writer.CreateFormFile("file", "audio.wav")
+	require.NoError(t, err)
+	audio := append(bytes.Repeat([]byte{0}, 64*1024), []byte("\r\n--audio-boundary-not-a-delimiter\r\n")...)
+	audio = append(audio, '\r') // Preserve a payload CR immediately before an LF delimiter.
+	_, err = file.Write(audio)
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteField("tag", "one"))
+	require.NoError(t, writer.WriteField("tag", "two"))
+	_, err = writer.CreateFormFile("extra", "empty.wav")
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	original := append([]byte("preamble\r\n"), body.Bytes()...)
+	original = append(original, []byte("epilogue\r\n")...)
+	for _, newline := range []string{"crlf", "lf", "crlf_binary_lf"} {
+		for _, action := range []string{"continue", "patch", "reject"} {
+			t.Run(newline+"/"+action, func(t *testing.T) {
+				raw, expectedAudio := original, audio
+				if newline == "crlf_binary_lf" {
+					expectedAudio = append(bytes.Clone(audio), []byte("x\n--audio-boundary\n")...)
+					raw = bytes.Replace(raw, audio, expectedAudio, 1)
+				}
+				if newline == "lf" {
+					raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+					expectedAudio = bytes.ReplaceAll(audio, []byte("\r\n"), []byte("\n"))
+				}
+				instances := fmt.Sprintf(`[{"id":"audio","name":"Audio","plugin":"rp-audio-disk","enabled":true,"global":true,"config":{"bytes":%d,"patch":%t,"reject":%t}}]`, len(expectedAudio), action == "patch", action == "reject")
+				setInstances(t, instances)
+				stored, err := common.CreateDiskBodyStorageFromReader(bytes.NewReader(raw), 1<<20)
+				require.NoError(t, err)
+				tracked := &observedDiskBody{BodyStorage: stored}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+				c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+				c.Request.ContentLength = int64(len(raw))
+				c.Set(common.KeyBodyStorage, tracked)
+				c.Set("original_model", "sxh-asr")
+				c.Set("group", "default")
+				t.Cleanup(func() {
+					storage, err := common.GetBodyStorage(c)
+					require.NoError(t, err)
+					require.NoError(t, storage.Close())
+				})
+				steps, _, apiErr := Ingress(c, types.RelayFormatOpenAIAudio)
+				if action == "reject" {
+					require.NotNil(t, apiErr)
+					assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
+				} else {
+					require.Nil(t, apiErr)
+				}
+				require.Len(t, steps, 1)
+				assert.Equal(t, int64(0), tracked.materialized, "ingress must not materialize the disk-backed upload")
+				storage, err := common.GetBodyStorage(c)
+				require.NoError(t, err)
+				assert.True(t, storage.IsDisk(), "rewritten ASR bodies must also stay on disk")
+				reader, err := storage.NewReader()
+				require.NoError(t, err)
+				actual, err := io.ReadAll(reader)
+				require.NoError(t, err)
+				require.NoError(t, reader.Close())
+				expected := raw
+				if action == "patch" {
+					expected = bytes.Replace(expected, []byte("private prompt"), []byte("safe prompt"), 1)
+					expected = bytes.Replace(expected, []byte("two"), []byte("second"), 1)
+				}
+				assert.Equal(t, expected, actual, "all bytes outside changed fields must be preserved")
+				assert.Equal(t, storage.Size(), c.Request.ContentLength)
+				if action != "reject" {
+					form, err := common.ParseMultipartFormReusable(c)
+					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, form.RemoveAll()) })
+					assert.Equal(t, []string{"sxh-asr"}, form.Value["model"])
+					file, err := form.File["file"][0].Open()
+					require.NoError(t, err)
+					payload, err := io.ReadAll(file)
+					require.NoError(t, err)
+					require.NoError(t, file.Close())
+					assert.Equal(t, expectedAudio, payload)
+				}
+			})
+		}
+	}
+	t.Run("patched_body_limit", func(t *testing.T) {
+		previousLimit := constant.MaxRequestBodyMB
+		constant.MaxRequestBodyMB = 1
+		t.Cleanup(func() { constant.MaxRequestBodyMB = previousLimit })
+		// Leave the valid body just below the cap; a small text patch pushes it over.
+		raw := append(bytes.Clone(original), bytes.Repeat([]byte("x"), (1<<20)-len(original)-1)...)
+		config, err := common.Marshal(map[string]any{"bytes": len(audio), "patch": true, "prompt": strings.Repeat("p", 1024)})
+		require.NoError(t, err)
+		setInstances(t, `[{"id":"audio","name":"Audio","plugin":"rp-audio-disk","enabled":true,"global":true,"config":`+string(config)+`}]`)
+		stored, err := common.CreateDiskBodyStorageFromReader(bytes.NewReader(raw), 1<<20)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, stored.Close()) })
+		tracked := &observedDiskBody{BodyStorage: stored}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+		c.Request.ContentLength = int64(len(raw))
+		c.Set(common.KeyBodyStorage, tracked)
+		c.Set("original_model", "sxh-asr")
+		c.Set("group", "default")
+		_, _, apiErr := Ingress(c, types.RelayFormatOpenAIAudio)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
+		assert.Zero(t, tracked.materialized)
+		reader, err := stored.NewReader()
+		require.NoError(t, err)
+		unchanged, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		assert.Equal(t, raw, unchanged, "an oversized rewrite must preserve the original upload")
+	})
+}
+
+func TestDiskFormEmptyFieldRewrite(t *testing.T) {
+	setupPlugins(t, `[{"id":"patch","name":"Patch","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"replace","path":"/prompt","value":"hello"}]}]}}}]`)
+	for _, newline := range []string{"\r\n", "\n"} {
+		for _, layout := range []string{"standard", "compact_before_file", "compact_last"} {
+			t.Run(fmt.Sprintf("%q/%s", newline, layout), func(t *testing.T) {
+				modelPart := "--edge" + newline + "Content-Disposition: form-data; name=\"model\"" + newline + newline + "sxh-asr" + newline
+				promptPart := "--edge" + newline + "Content-Disposition: form-data; name=\"prompt\"" + newline + newline
+				payload := []byte{0, 0xff, 'A', '\r', 'B', '\n'}
+				filePart := []byte("--edge" + newline + "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"" + newline + "Content-Type: audio/wav" + newline + newline)
+				filePart = append(filePart, payload...)
+				filePart = append(filePart, newline...)
+				raw := []byte(modelPart)
+				if layout == "compact_last" {
+					raw = append(raw, filePart...)
+				}
+				raw = append(raw, promptPart...)
+				if layout == "standard" {
+					raw = append(raw, newline...)
+				}
+				if layout != "compact_last" {
+					raw = append(raw, filePart...)
+				}
+				raw = append(raw, []byte("--edge--"+newline)...)
+				before, err := multipart.NewReader(bytes.NewReader(raw), "edge").ReadForm(1024)
+				require.NoError(t, err)
+				require.Equal(t, []string{""}, before.Value["prompt"])
+				require.Len(t, before.File["file"], 1)
+				t.Cleanup(func() { require.NoError(t, before.RemoveAll()) })
+				stored, err := common.CreateDiskBodyStorageFromReader(bytes.NewReader(raw), 1<<20)
+				require.NoError(t, err)
+				tracked := &observedDiskBody{BodyStorage: stored}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+				c.Request.Header.Set("Content-Type", "multipart/form-data; boundary=edge")
+				c.Request.ContentLength = int64(len(raw))
+				c.Set(common.KeyBodyStorage, tracked)
+				c.Set("original_model", "sxh-asr")
+				c.Set("group", "default")
+				t.Cleanup(func() {
+					storage, err := common.GetBodyStorage(c)
+					require.NoError(t, err)
+					require.NoError(t, storage.Close())
+				})
+				_, _, apiErr := Ingress(c, types.RelayFormatOpenAIAudio)
+				require.Nil(t, apiErr)
+				assert.Zero(t, tracked.materialized)
+				after, err := common.ParseMultipartFormReusable(c)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, after.RemoveAll()) })
+				assert.Equal(t, []string{"hello"}, after.Value["prompt"])
+				require.Len(t, after.File["file"], 1)
+				file, err := after.File["file"][0].Open()
+				require.NoError(t, err)
+				content, err := io.ReadAll(file)
+				require.NoError(t, err)
+				require.NoError(t, file.Close())
+				assert.Equal(t, payload, content)
+				assert.Equal(t, "a.wav", after.File["file"][0].Filename)
+				assert.Equal(t, "audio/wav", after.File["file"][0].Header.Get("Content-Type"))
+				storage, err := common.GetBodyStorage(c)
+				require.NoError(t, err)
+				assert.True(t, storage.IsDisk())
+				reader, err := storage.NewReader()
+				require.NoError(t, err)
+				actual, err := io.ReadAll(reader)
+				require.NoError(t, err)
+				require.NoError(t, reader.Close())
+				expected := bytes.Replace(raw, []byte(promptPart), []byte(promptPart+"hello"), 1)
+				if layout != "standard" {
+					expected = bytes.Replace(raw, []byte(promptPart), []byte(promptPart+"hello"+newline), 1)
+				}
+				assert.Equal(t, expected, actual, "rewrite must keep the file, headers and boundaries intact")
+			})
+		}
+	}
 }

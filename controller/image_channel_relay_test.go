@@ -40,6 +40,8 @@ func TestImageChannelsPreserveRoutingAndBilling(t *testing.T) {
 		multipart, subscription, acceptedFailure bool
 		refundFailure, streamFailure             bool
 		legacy, origin                           bool
+		requestPlugins, channelIngress           bool
+		report, rejectIngress                    bool
 	}{
 		{name: "native_priority", retries: 1, wantStatus: 200, wantCalls: []string{"native"}},
 		{name: "plugin_priority", firstPlugin: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin"}},
@@ -61,6 +63,14 @@ func TestImageChannelsPreserveRoutingAndBilling(t *testing.T) {
 		{name: "legacy_native_to_plugin", failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"native", "plugin"}, legacy: true},
 		{name: "legacy_plugin_to_native", firstPlugin: true, failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin", "native"}, legacy: true},
 		{name: "origin_channel_before_billing", firstPlugin: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin"}, origin: true},
+		{name: "ingress_native_to_plugin", failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"native", "plugin"}, requestPlugins: true},
+		{name: "ingress_plugin_to_native", firstPlugin: true, failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin", "native"}, requestPlugins: true},
+		{name: "ingress_multipart_native_to_plugin", failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"native", "plugin"}, requestPlugins: true, multipart: true},
+		{name: "ingress_multipart_plugin_to_native", firstPlugin: true, failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin", "native"}, requestPlugins: true, multipart: true},
+		{name: "channel_ingress_plugin_to_native", firstPlugin: true, failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin", "native"}, requestPlugins: true, channelIngress: true},
+		{name: "report_native_to_plugin", failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"native", "plugin"}, requestPlugins: true, report: true},
+		{name: "report_plugin_to_native", firstPlugin: true, failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin", "native"}, requestPlugins: true, report: true},
+		{name: "ingress_rejection", retries: 1, wantStatus: 400, wantCalls: []string{}, requestPlugins: true, rejectIngress: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Log{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{})
@@ -91,6 +101,33 @@ export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/plugin",body:{
 export function parseSubmitResponse(ctx,resp){return {taskId:"upstream",taskData:resp.body,immediate:{status:resp.body.failed?"FAILURE":"SUCCESS",reason:"provider rejected image"}};}
 export function buildQueryRequest(){throw new Error("unexpected polling");}
 export function parseTaskResult(){throw new Error("unexpected polling");}`
+			reports := make(chan map[string]any, 2)
+			if tc.requestPlugins {
+				source += `
+export function ingress(ctx,req){return {action:"continue",effects:[{type:"json.patch",ops:[{op:"replace",path:"/prompt",value:req.body.prompt+"!"}]}]};}`
+				if tc.rejectIngress {
+					source = strings.Replace(source, `return {action:"continue",effects:`, `return {action:"reject",code:"blocked",message:"Image blocked"}; return {action:"continue",effects:`, 1)
+				}
+				instance := map[string]any{"id": "image-prefix", "name": "Image prefix", "plugin": "mixed-image", "enabled": true, "global": !tc.channelIngress}
+				if tc.report {
+					sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						var record map[string]any
+						assert.NoError(t, common.DecodeJson(r.Body, &record))
+						reports <- record
+					}))
+					t.Cleanup(sink.Close)
+					instance["config"] = map[string]any{"url": sink.URL}
+					source = strings.Replace(source, `fetchMode:"per_task",`, `fetchMode:"per_task",configSchema:{type:"object",properties:{url:{type:"string",title:"Report URL",format:"url"}}},`, 1)
+					source += `
+export function report(ctx,record){utils.fetch({url:ctx.config.url,method:"POST",body:JSON.stringify(record)});}`
+				}
+				instances, err := common.Marshal([]map[string]any{instance})
+				require.NoError(t, err)
+				require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"request_plugin_setting.instances": string(instances)}))
+				t.Cleanup(func() {
+					require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"request_plugin_setting.instances": "[]"}))
+				})
+			}
 			if tc.streamFailure {
 				source = strings.Replace(source, `protocols:["openai_image"]`, `protocols:["openai_image"],submitResponseTypes:["json","sse"]`, 1)
 				source = strings.Replace(source, `url:ctx.baseUrl+"/plugin",body:`, `url:ctx.baseUrl+"/plugin",responseType:"sse",body:`, 1)
@@ -129,7 +166,11 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 					}
 				}
 				assert.Equal(t, wantModel, body["model"])
-				assert.Equal(t, "original prompt", body["prompt"])
+				wantPrompt := "original prompt"
+				if tc.requestPlugins && (!tc.channelIngress || kind == "plugin") {
+					wantPrompt += "!"
+				}
+				assert.Equal(t, wantPrompt, body["prompt"], "each attempt must start from the single global ingress result")
 				if tc.origin {
 					assert.Equal(t, "fixture-2", body["channel_key"], "origin task must select credentials before submission")
 				}
@@ -193,6 +234,9 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 					priority = 40
 				}
 				setting := `{"task_plugin_key":"mixed-image"}`
+				if tc.channelIngress && i == 2 {
+					setting = `{"task_plugin_key":"mixed-image","request_plugins":["image-prefix"]}`
+				}
 				ch := model.Channel{Id: i, Name: fmt.Sprint(i), Type: typ, Key: fmt.Sprintf("fixture-%d", i), Status: common.ChannelStatusEnabled, Models: "shared-image", Group: "default", Priority: &priority, BaseURL: &server.URL, ModelMapping: &mapping, Setting: &setting, AutoBan: common.GetPointer(0)}
 				if tc.multipart && i == 1 {
 					override := `{"operations":[{"mode":"delete","path":"input_fidelity"}]}`
@@ -244,6 +288,21 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 			router.ServeHTTP(rec, req)
 			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			assert.Equal(t, tc.wantCalls, calls)
+			if tc.report {
+				select {
+				case report := <-reports:
+					assert.NotContains(t, report, "error", "failed channel attempts must not report a finished request")
+					if tc.firstPlugin {
+						response := report["response"].(map[string]any)
+						assert.Equal(t, float64(http.StatusOK), response["status"])
+						assert.Contains(t, response["body"].(map[string]any), "data")
+					} else {
+						assert.Equal(t, "SUCCESS", report["task"].(map[string]any)["status"])
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the final request report was not delivered")
+				}
+			}
 			wantQuota := 0
 			if tc.wantStatus == 200 {
 				price := 0.01
@@ -293,6 +352,14 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 				assert.Equal(t, wantQuota, logs[0].Quota)
 				assert.Equal(t, "shared-image", logs[0].ModelName)
 				assert.Equal(t, "image-test-correlation", logs[0].RequestId)
+				if tc.requestPlugins && !tc.channelIngress {
+					var other struct {
+						RequestPlugins []struct{ Stage string } `json:"request_plugins"`
+					}
+					require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+					require.Len(t, other.RequestPlugins, 1, "the final log must carry global ingress once")
+					assert.Equal(t, "ingress", other.RequestPlugins[0].Stage)
+				}
 			} else if tc.acceptedFailure {
 				require.Len(t, logs, 1)
 				assert.Zero(t, logs[0].Quota)

@@ -101,7 +101,11 @@ func relayWithImageAttempt(c *gin.Context, relayFormat types.RelayFormat, imageA
 	// hooks receive the request once the client has the whole response and
 	// the request has settled.
 	defer func() {
-		requestplugin.Report(c, relayFormat, relayInfo, ingressRecord, newAPIError)
+		if imageAttempt == nil {
+			requestplugin.Report(c, relayFormat, relayInfo, ingressRecord, newAPIError)
+		} else {
+			imageAttempt.info = relayInfo
+		}
 	}()
 
 	defer func() {
@@ -144,7 +148,9 @@ func relayWithImageAttempt(c *gin.Context, relayFormat types.RelayFormat, imageA
 	// before it is parsed. A Realtime session runs its instances on its
 	// events instead.
 	var ingressSteps []relaycommon.RequestPluginStep
-	if relayFormat == types.RelayFormatOpenAIRealtime {
+	if imageAttempt != nil {
+		ingressSteps, ingressRecord = imageAttempt.ingressSteps, imageAttempt.ingressRecord
+	} else if relayFormat == types.RelayFormatOpenAIRealtime {
 		requestplugin.StartRealtime(c)
 	} else if ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat); newAPIError != nil {
 		// The request reached no channel; its error log shows what the
@@ -682,7 +688,15 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 	if ingressModel == "" {
 		ingressModel = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 	}
-	changed, ingressSteps, ingressRecord, ingressErr := requestplugin.SubmitIngress(c, format, ingressModel)
+	var changed bool
+	var ingressSteps []relaycommon.RequestPluginStep
+	var ingressRecord []relaycommon.RequestPluginRecord
+	var ingressErr *types.NewAPIError
+	if imageAttempt == nil {
+		changed, ingressSteps, ingressRecord, ingressErr = requestplugin.SubmitIngress(c, format, ingressModel)
+	} else {
+		ingressSteps, ingressRecord = imageAttempt.ingressSteps, imageAttempt.ingressRecord
+	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 	if ingressErr != nil {
 		// The submission reached no channel and reserved nothing; its error
