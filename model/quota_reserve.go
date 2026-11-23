@@ -273,10 +273,12 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 	if unlimited {
 		if common.RedisEnabled {
 			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
-				return false, err
+				// 与既有消费入口保持一致：缓存故障不阻断无限额令牌，仍持久化真实用量。
+				common.SysLog(common.LogText("failed to decrease token quota: %s", err.Error()))
 			}
 		}
-		return true, persistTokenQuotaDelta(id, -quota)
+		err := persistTokenQuotaDelta(id, -quota)
+		return err == nil, err
 	}
 	if !common.RedisEnabled {
 		return reserveTokenQuotaDB(id, quota)

@@ -211,8 +211,14 @@ func TokenOperationAudit() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var action, content string
 		switch c.Request.Method + " " + c.FullPath() {
+		case "POST /api/token/:id/quota-adjustments":
+			action, content = "token.quota_adjustment", "令牌积分加扣"
+		case "PATCH /api/token/:id/attributes":
+			action, content = "token.attributes_update", "令牌属性更新"
 		case "POST /api/token/:id/credits":
 			action, content = "token.credit", "令牌积分充值"
+		case "POST /api/token/provisions":
+			action, content = "token.provision", "幂等创建令牌"
 		case "POST /api/token/":
 			action, content = "token.create", "API token creation"
 		case "PUT /api/token/":

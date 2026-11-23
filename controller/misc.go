@@ -48,7 +48,11 @@ func GetStatus(c *gin.Context) {
 	legalSetting := system_setting.GetLegalSettings()
 
 	data := gin.H{
+		"token_quota_adjustment_v1":   true,
+		"token_attributes_v1":         true,
+		"manager_integration_v1":      true,
 		"token_credit_v1":             true,
+		"token_usage_v1":              true,
 		"version":                     common.Version,
 		"start_time":                  common.StartTime,
 		"email_verification":          common.EmailVerificationEnabled,

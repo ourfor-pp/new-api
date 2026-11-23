@@ -343,6 +343,7 @@ func migrateDB() error {
 		&Channel{},
 		&Token{},
 		&TokenCredit{},
+		&TokenProvision{},
 		&User{},
 		&UserSession{},
 		&AuthFlow{},

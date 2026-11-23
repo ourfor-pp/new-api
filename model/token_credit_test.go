@@ -67,6 +67,24 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 			require.Equal(t, 100, preserved.RemainQuota)
 			require.Equal(t, 30, preserved.UsedQuota)
 			require.Zero(t, preserved.CreditRevision)
+
+			// 模拟已有充值账本升级：新管理标记不得改变历史支付回执的指纹或余额。
+			require.NoError(t, db.Migrator().DropColumn(&TokenCredit{}, "administrative"))
+			oldInput := TokenCreditInput{OperationID: "legacy_paid", QuotaDelta: "11", ExpectedTokenFingerprint: fmt.Sprintf("%x", sha256.Sum256([]byte(token.Key)))}
+			oldFingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d\n11\n%s", token.Id, oldInput.ExpectedTokenFingerprint))))
+			require.NoError(t, db.Table(db.NamingStrategy.TableName("TokenCredit")).Create(map[string]any{"user_id": 7, "token_id": token.Id, "operation_id": oldInput.OperationID, "fingerprint": oldFingerprint, "quota_delta": 11, "credit_revision": 1, "db_before_quota": 89, "db_after_quota": 100, "status": "completed", "db_applied": true, "created_at": time.Now().UTC()}).Error)
+			require.NoError(t, db.Model(&Token{}).Where("id=?", token.Id).Update("credit_revision", 1).Error)
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&Token{}, &TokenCredit{}))
+			}
+			oldReceipt, created, err := CreateTokenCredit(context.Background(), 7, token.Id, oldInput)
+			require.NoError(t, err)
+			require.False(t, created)
+			require.False(t, oldReceipt.Administrative)
+			require.NoError(t, db.First(&preserved, token.Id).Error)
+			require.Equal(t, 100, preserved.RemainQuota)
+			require.Equal(t, 30, preserved.UsedQuota)
+
 			query := "SELECT version()"
 			if dialect == common.DatabaseTypeSQLite {
 				query = "SELECT sqlite_version()"
@@ -82,8 +100,11 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 					resetBatchUpdateTestState(t)
 					common.RedisEnabled = tc.redis
 					var redisFailure func(string)
+					var advanceFence func()
 					if tc.redis {
-						redisFailure = useUserCacheMiniRedis(t).SetError
+						redisServer := useUserCacheMiniRedis(t)
+						redisFailure = redisServer.SetError
+						advanceFence = func() { redisServer.FastForward(tokenCacheFenceSeconds * time.Second) }
 					}
 					common.BatchUpdateEnabled = tc.batch
 					current := Token{UserId: 7, Key: "credit-" + tc.name, Status: common.TokenStatusEnabled, RemainQuota: 100, UsedQuota: 30, ExpiredTime: -1}
@@ -97,6 +118,11 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 					if tc.cold {
 						require.NoError(t, common.RDB.Del(ctx, getTokenCacheKey(current.Key)).Err())
 					}
+					snapshot, e := ReadTokenUsageOverview(ctx, 7, current.Id)
+					require.NoError(t, e)
+					require.Equal(t, int64(90), snapshot.TotalAvailable)
+					require.Equal(t, int64(40), snapshot.TotalUsed)
+					require.Equal(t, int64(130), snapshot.TotalGranted)
 					input := TokenCreditInput{OperationID: "purchase_1_" + tc.name, QuotaDelta: "100", ExpectedTokenFingerprint: fmt.Sprintf("%x", sha256.Sum256([]byte(current.Key)))}
 					op, created, e := CreateTokenCredit(ctx, 7, current.Id, input)
 					require.NoError(t, e)
@@ -216,6 +242,92 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 						require.Equal(t, 379, cached.RemainQuota)
 						require.Equal(t, 48, cached.UsedQuota)
 					}
+
+					// 管理端的加扣、并发消费与属性更新共用令牌同步边界。
+					managed := Token{UserId: 7, Key: "managed-" + tc.name, Status: common.TokenStatusEnabled, RemainQuota: 100, UsedQuota: 30, ExpiredTime: -1}
+					require.NoError(t, db.Create(&managed).Error)
+					_, e = GetTokenByKey(managed.Key, true)
+					require.NoError(t, e)
+					adjustment := TokenCreditInput{OperationID: "debit_" + tc.name, QuotaDelta: "-20", ExpectedTokenFingerprint: fmt.Sprintf("%x", sha256.Sum256([]byte(managed.Key)))}
+					var debitWorkers sync.WaitGroup
+					debitErrors := make(chan error, 16)
+					for range 8 {
+						debitWorkers.Go(func() { _, _, err := AdjustTokenQuota(ctx, 7, managed.Id, adjustment, 1); debitErrors <- err })
+						debitWorkers.Go(func() {
+							ok, err := TryReserveTokenQuota(managed.Id, managed.Key, 1, false)
+							if err == nil && !ok {
+								err = fmt.Errorf("消费失败")
+							}
+							debitErrors <- err
+						})
+					}
+					debitWorkers.Wait()
+					close(debitErrors)
+					for err := range debitErrors {
+						require.NoError(t, err)
+					}
+					batchUpdate()
+					require.NoError(t, db.First(&managed, managed.Id).Error)
+					require.Equal(t, 72, managed.RemainQuota)
+					require.Equal(t, 38, managed.UsedQuota)
+					receipt, created, err := AdjustTokenQuota(ctx, 7, managed.Id, adjustment, 1)
+					require.NoError(t, err)
+					require.False(t, created)
+					require.Equal(t, int64(-20), receipt.QuotaDelta)
+					changed := adjustment
+					changed.QuotaDelta = "-21"
+					_, _, err = AdjustTokenQuota(ctx, 7, managed.Id, changed, 1)
+					require.ErrorIs(t, err, ErrTokenCreditConflict)
+					_, _, err = AdjustTokenQuota(ctx, 7, managed.Id, adjustment, 0)
+					require.ErrorIs(t, err, ErrTokenCreditConflict)
+					changed.OperationID = "empty_" + tc.name
+					changed.QuotaDelta = "-72"
+					_, _, err = AdjustTokenQuota(ctx, 7, managed.Id, changed, 1)
+					require.ErrorIs(t, err, ErrTokenCreditInvalid)
+					_, _, err = AdjustTokenQuota(ctx, 8, managed.Id, changed, 0)
+					require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+					_, _, err = AdjustTokenQuota(ctx, 7, managed.Id, changed, 0)
+					require.NoError(t, err)
+					require.NoError(t, db.First(&managed, managed.Id).Error)
+					require.Zero(t, managed.RemainQuota)
+					require.Equal(t, 38, managed.UsedQuota)
+					require.NoError(t, db.Model(&managed).Updates(map[string]any{"status": common.TokenStatusDisabled, "expired_time": 1}).Error)
+					require.NoError(t, invalidateTokenCacheForMutation(managed.Key))
+					changed.OperationID = "add_" + tc.name
+					changed.QuotaDelta = "50"
+					managedReceipt, _, adjustErr := AdjustTokenQuota(ctx, 7, managed.Id, changed, 1)
+					require.NoError(t, adjustErr)
+					if tc.redis {
+						require.Equal(t, "cache_pending", managedReceipt.Status)
+						advanceFence()
+						managedReceipt, _, adjustErr = AdjustTokenQuota(ctx, 7, managed.Id, changed, 1)
+						require.NoError(t, adjustErr)
+						require.Equal(t, "completed", managedReceipt.Status)
+					}
+					require.NoError(t, db.First(&managed, managed.Id).Error)
+					require.Equal(t, 50, managed.RemainQuota)
+					require.Equal(t, common.TokenStatusDisabled, managed.Status)
+					if tc.redis {
+						cached, err := cacheGetTokenByKey(managed.Key)
+						require.NoError(t, err)
+						require.Equal(t, 50, cached.RemainQuota)
+						require.Equal(t, common.TokenStatusDisabled, cached.Status)
+						// 已入账、完成标记丢失后重放不再扣减缓存。
+						require.NoError(t, db.Model(&TokenCredit{}).Where("id=?", receipt.ID).Updates(map[string]any{"status": "cache_pending", "completed_at": nil}).Error)
+						_, _, err = AdjustTokenQuota(ctx, 7, managed.Id, adjustment, 1)
+						require.NoError(t, err)
+					}
+					expiry := time.Now().Add(time.Hour).Unix()
+					name := "改名后的令牌"
+					require.NoError(t, PatchTokenAttributes(ctx, 7, managed.Id, TokenAttributesInput{ExpectedTokenFingerprint: adjustment.ExpectedTokenFingerprint, ExpiredTime: &expiry, Name: &name}))
+					require.NoError(t, db.First(&managed, managed.Id).Error)
+					require.Equal(t, 50, managed.RemainQuota)
+					require.Equal(t, 38, managed.UsedQuota)
+					require.Equal(t, expiry, managed.ExpiredTime)
+					require.Equal(t, common.TokenStatusDisabled, managed.Status)
+					require.ErrorIs(t, PatchTokenAttributes(ctx, 8, managed.Id, TokenAttributesInput{ExpectedTokenFingerprint: adjustment.ExpectedTokenFingerprint, ExpiredTime: &expiry}), gorm.ErrRecordNotFound)
+					require.ErrorIs(t, PatchTokenAttributes(ctx, 7, managed.Id, TokenAttributesInput{ExpectedTokenFingerprint: fmt.Sprintf("%064d", 0), ExpiredTime: &expiry}), ErrTokenCreditConflict)
+
 				})
 			}
 		})

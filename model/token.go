@@ -348,6 +348,9 @@ func (token *Token) SelectUpdate() (err error) {
 	barrier := tokenQuotaBarrier(token.Id)
 	barrier.Lock()
 	defer barrier.Unlock()
+	if err = flushTokenQuotaBatch(token.Id); err != nil {
+		return err
+	}
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before status update: %s", cacheErr.Error()))
 	}

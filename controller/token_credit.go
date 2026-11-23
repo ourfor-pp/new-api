@@ -11,19 +11,35 @@ import (
 	"strconv"
 )
 
-func CreateTokenCredit(c *gin.Context) {
+func CreateTokenCredit(c *gin.Context) { createTokenQuotaChange(c, false) }
+func AdjustTokenQuota(c *gin.Context)  { createTokenQuotaChange(c, true) }
+func createTokenQuotaChange(c *gin.Context, administrative bool) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil || id <= 0 {
 		writeTokenCreditError(c, model.ErrTokenCreditInvalid)
 		return
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
-	var input model.TokenCreditInput
+	var input struct {
+		model.TokenCreditInput
+		MinimumRemaining string `json:"minimum_remaining"`
+	}
 	if err = common.DecodeJson(c.Request.Body, &input); err != nil {
 		writeTokenCreditError(c, model.ErrTokenCreditInvalid)
 		return
 	}
-	op, created, err := model.CreateTokenCredit(c.Request.Context(), c.GetInt("id"), id, input)
+	var op model.TokenCredit
+	var created bool
+	if administrative {
+		minimum, e := strconv.ParseInt(input.MinimumRemaining, 10, 64)
+		if e != nil || strconv.FormatInt(minimum, 10) != input.MinimumRemaining {
+			writeTokenCreditError(c, model.ErrTokenCreditInvalid)
+			return
+		}
+		op, created, err = model.AdjustTokenQuota(c.Request.Context(), c.GetInt("id"), id, input.TokenCreditInput, minimum)
+	} else {
+		op, created, err = model.CreateTokenCredit(c.Request.Context(), c.GetInt("id"), id, input.TokenCreditInput)
+	}
 	if err != nil {
 		writeTokenCreditError(c, err)
 		return

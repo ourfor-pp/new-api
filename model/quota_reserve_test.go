@@ -299,6 +299,17 @@ func TestReserveFallsBackToDatabaseWhenRedisIsUnavailable(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, reserved)
 	assert.Equal(t, 15, getUserQuotaFromDB(t, user.Id))
+
+	// 无限额令牌也应沿用 Redis 故障降级，不能阻断原本可用的模型请求。
+	token := createReserveTestToken(t, 20)
+	require.NoError(t, DB.Model(&token).Update("unlimited_quota", true).Error)
+	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 5, true)
+	require.NoError(t, err)
+	assert.True(t, reserved)
+	var persisted Token
+	require.NoError(t, DB.First(&persisted, token.Id).Error)
+	assert.Equal(t, 15, persisted.RemainQuota)
+	assert.Equal(t, 5, persisted.UsedQuota)
 }
 
 func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {

@@ -38,6 +38,7 @@ type TokenCredit struct {
 	TokenID        int        `json:"token_id" gorm:"uniqueIndex:idx_credit_token_revision"`
 	Fingerprint    string     `json:"-" gorm:"size:64"`
 	QuotaDelta     int64      `json:"quota_delta,string"`
+	Administrative bool       `json:"-" gorm:"not null;default:false"`
 	CreditRevision int64      `json:"credit_revision,string" gorm:"uniqueIndex:idx_credit_token_revision"`
 	DBBeforeQuota  int64      `json:"db_before_quota,string"`
 	DBAfterQuota   int64      `json:"db_after_quota,string"`
@@ -54,14 +55,29 @@ type TokenCreditInput struct {
 }
 
 func CreateTokenCredit(ctx context.Context, owner, tokenID int, input TokenCreditInput) (TokenCredit, bool, error) {
+	return createTokenQuotaChange(ctx, owner, tokenID, input, false, 0)
+}
+
+// 管理调整与客户支付共用同一本增量账本，但管理调整允许负数，不擅自启用令牌。
+func AdjustTokenQuota(ctx context.Context, owner, tokenID int, input TokenCreditInput, minimum int64) (TokenCredit, bool, error) {
+	if minimum < 0 || minimum > 1 {
+		return TokenCredit{}, false, ErrTokenCreditInvalid
+	}
+	return createTokenQuotaChange(ctx, owner, tokenID, input, true, minimum)
+}
+
+func createTokenQuotaChange(ctx context.Context, owner, tokenID int, input TokenCreditInput, administrative bool, minimum int64) (TokenCredit, bool, error) {
 	delta, err := strconv.ParseInt(input.QuotaDelta, 10, 64)
-	if err != nil || delta <= 0 || delta > int64(common.MaxWalletQuota) || strconv.FormatInt(delta, 10) != input.QuotaDelta || !tokenCreditID.MatchString(input.OperationID) || len(input.ExpectedTokenFingerprint) != 64 || owner <= 0 || tokenID <= 0 {
+	if err != nil || (delta == 0 || (!administrative && delta < 0)) || delta < -int64(common.MaxWalletQuota) || delta > int64(common.MaxWalletQuota) || strconv.FormatInt(delta, 10) != input.QuotaDelta || !tokenCreditID.MatchString(input.OperationID) || len(input.ExpectedTokenFingerprint) != 64 || owner <= 0 || tokenID <= 0 {
 		return TokenCredit{}, false, ErrTokenCreditInvalid
 	}
 	if _, err = hex.DecodeString(input.ExpectedTokenFingerprint); err != nil {
 		return TokenCredit{}, false, ErrTokenCreditInvalid
 	}
 	fingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d\n%d\n%s", tokenID, delta, input.ExpectedTokenFingerprint))))
+	if administrative {
+		fingerprint = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("adjustment\n%s\n%d", fingerprint, minimum))))
+	}
 	barrier := tokenQuotaBarrier(tokenID)
 	barrier.Lock()
 	defer barrier.Unlock()
@@ -92,21 +108,25 @@ func CreateTokenCredit(ctx context.Context, owner, tokenID int, input TokenCredi
 			if fmt.Sprintf("%x", sha256.Sum256([]byte(token.Key))) != input.ExpectedTokenFingerprint {
 				return ErrTokenCreditConflict
 			}
-			if token.UnlimitedQuota || (token.Status != common.TokenStatusEnabled && token.Status != common.TokenStatusExhausted) || (token.ExpiredTime != -1 && token.ExpiredTime <= common.GetTimestamp()) {
+			if token.UnlimitedQuota || (administrative && (token.Status < common.TokenStatusEnabled || token.Status > common.TokenStatusExhausted)) || (!administrative && ((token.Status != common.TokenStatusEnabled && token.Status != common.TokenStatusExhausted) || (token.ExpiredTime != -1 && token.ExpiredTime <= common.GetTimestamp()))) {
 				return ErrTokenCreditInvalid
 			}
-			if int64(token.RemainQuota) > int64(common.MaxWalletQuota)-delta {
+			if int64(token.RemainQuota) > int64(common.MaxWalletQuota)-delta || (administrative && int64(token.RemainQuota) < minimum-delta) {
 				return ErrTokenCreditInvalid
 			}
-			op = TokenCredit{UserID: owner, OperationID: input.OperationID, TokenID: tokenID, Fingerprint: fingerprint, QuotaDelta: delta, CreditRevision: token.CreditRevision + 1, DBBeforeQuota: int64(token.RemainQuota), DBAfterQuota: int64(token.RemainQuota) + delta, Status: "cache_pending", DBApplied: true, CreatedAt: time.Now().UTC()}
+			op = TokenCredit{UserID: owner, OperationID: input.OperationID, TokenID: tokenID, Fingerprint: fingerprint, QuotaDelta: delta, Administrative: administrative, CreditRevision: token.CreditRevision + 1, DBBeforeQuota: int64(token.RemainQuota), DBAfterQuota: int64(token.RemainQuota) + delta, Status: "cache_pending", DBApplied: true, CreatedAt: time.Now().UTC()}
 			if e = tx.Create(&op).Error; e != nil {
 				return e
 			}
 			updates := map[string]any{"remain_quota": gorm.Expr("remain_quota + ?", delta), "credit_revision": op.CreditRevision}
-			if token.Status == common.TokenStatusExhausted && op.DBAfterQuota > 0 {
+			if !administrative && token.Status == common.TokenStatusExhausted && op.DBAfterQuota > 0 {
 				updates["status"] = common.TokenStatusEnabled
 			}
-			result := tx.Model(&Token{}).Where("id = ? AND remain_quota <= ?", tokenID, int64(common.MaxWalletQuota)-delta).Updates(updates)
+			query := tx.Model(&Token{}).Where("id = ? AND remain_quota <= ?", tokenID, int64(common.MaxWalletQuota)-delta)
+			if administrative {
+				query = query.Where("remain_quota >= ?", minimum-delta)
+			}
+			result := query.Updates(updates)
 			if result.Error != nil {
 				return result.Error
 			}
@@ -182,11 +202,11 @@ if revision >= target then redis.call('SET',KEYS[2],revision); return 1 end
 if revision + 1 ~= target then return -2 end
 redis.call('HINCRBY',KEYS[1],'RemainQuota',ARGV[2])
 redis.call('HSET',KEYS[1],'CreditRevision',ARGV[1])
-if tonumber(redis.call('HGET',KEYS[1],'RemainQuota') or '0') > 0 and tonumber(redis.call('HGET',KEYS[1],'Status') or '0') == tonumber(ARGV[3]) then redis.call('HSET',KEYS[1],'Status',ARGV[4]) end
+if ARGV[5] == 'false' and tonumber(redis.call('HGET',KEYS[1],'RemainQuota') or '0') > 0 and tonumber(redis.call('HGET',KEYS[1],'Status') or '0') == tonumber(ARGV[3]) then redis.call('HSET',KEYS[1],'Status',ARGV[4]) end
 redis.call('SET',KEYS[2],ARGV[1])
 return 1`
 		for _, credit := range pending {
-			result, e := common.RDB.Eval(ctx, script, []string{getTokenCacheKey(token.Key), getTokenCreditRevisionKey(token.Key)}, credit.CreditRevision, credit.QuotaDelta, common.TokenStatusExhausted, common.TokenStatusEnabled).Int()
+			result, e := common.RDB.Eval(ctx, script, []string{getTokenCacheKey(token.Key), getTokenCreditRevisionKey(token.Key)}, credit.CreditRevision, credit.QuotaDelta, common.TokenStatusExhausted, common.TokenStatusEnabled, strconv.FormatBool(credit.Administrative)).Int()
 			if e != nil {
 				return e
 			}
