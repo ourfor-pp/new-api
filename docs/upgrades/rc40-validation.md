@@ -12,7 +12,11 @@ OWASP核对依据：ASVS 5.0.0，Authentication Cheat Sheet 和 Session Manageme
 
 参考：https://asvs.owasp.org/ 、https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html 、https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html 。
 
-尚未放行：生产数据副本升级/回滚演练、真实秘塔上传插件和上游生成/结算、火山TTS/ASR付费联调、Manager联合业务验收。生产数据库中的插件、渠道与价格不随Git分支迁移；部署前须另行备份并核对。上游敏感词配置迁移、72小时任务超时和系统任务默认保留30天的变化需纳入发布及回滚计划。根模块全量 `GOMAXPROCS=2 go test -p 2 -timeout 10m ./...`、定向 race、relaykit/tokenkit 各自 `GOWORK=off go build ./...` 均通过；前端 Bun 1.4.4 安装锁文件、1495 文件类型检查和生产构建通过，完整前端测试继续运行。不能把本地构建与合成库结果当作生产放行。
+尚未放行：生产数据副本升级/回滚演练、真实秘塔上传插件和上游生成/结算、火山TTS/ASR付费联调、Manager联合业务验收。生产数据库中的插件、渠道与价格不随Git分支迁移；部署前须另行备份并核对。上游敏感词配置迁移、72小时任务超时和系统任务默认保留30天的变化需纳入发布及回滚计划。根模块全量 `GOMAXPROCS=2 go test -p 2 -timeout 10m ./...`、定向 race、relaykit/tokenkit 各自 `GOWORK=off go build ./...` 均通过；前端 Bun 1.4.4 安装锁文件、1495 文件类型检查和生产构建通过，前端完整回归中 235 个文件、2849 项用例通过，Intl lint 套件的 26 项因沙箱禁止 `spawnSync`（EPERM）而未运行；随后在允许子进程的环境中单独执行 `bun run test scripts/oxlint/__tests__/intl-locale.test.ts --maxWorkers=1 --reporter=verbose`，26 项全部通过。合计 236 个测试文件、2875 项用例完成验证；不是同一次无沙箱全量运行。不能把本地构建与合成库结果当作生产放行。
+
+本地候选应用提交 `6ab9d5cda`，镜像 `local/new-api:1.0.0-rc.51-sxh.1-6ab9d5cda`。从该干净提交的源码归档及已验证前端产物构建，使用项目 PGO、Go 1.26.10、`CGO_ENABLED=0` 和 `GOEXPERIMENT=greenteagc`。本地镜像沿用 rc.45 的 Debian bookworm 运行时底座，替换新版二进制和许可证；没有执行标准 Dockerfile 的所有构建阶段或多架构构建。无网络独立空库的启动、重复启动及 `/api/status` 版本检查通过，容器内 `alibaba@1.5.0` 插件加载通过。本地缓存的 `minimax-meta@1.1.2-sxh.1` 源码也通过新版 CLI lint，但这不是生产活动插件一致性或真实生成/计费验收。
+
+候选镜像归档 `.tmp/rc51-candidate/new-api-1.0.0-rc.51-sxh.1-6ab9d5cda.tar.gz` 为 301827374 字节，SHA-256 `2b4aee61e6bbb3713d9770916c76c9530e3e6a04e7e8b277c6721dd0cd1be7d7`。二进制 SHA-256 `313ed6e57fa85ce30f4acd008af6c1c3bd0258ac4fc66256a7fa8545062e6301`。产物及核验回执在 `.tmp/rc51-candidate/receipt.json`，测试日志在 `.tmp/rc51-integration/`。隔离测试容器均已停止；没有推送 Git、发布标签、上传镜像或部署生产。后续明确推送目标为 `origin/sxh/rc51`，不推送上游。
 
 ## 2026-10-20 正式上线与稳定分支
 
