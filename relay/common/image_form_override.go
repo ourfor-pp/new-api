@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 )
 
@@ -56,7 +57,7 @@ func ApplyImageFormDeletes(fields map[string][]string, info *RelayInfo) (map[str
 		if err != nil {
 			return nil, err
 		}
-		matched, err := checkConditions(data, contextJSON, op.Conditions, op.Logic)
+		matched, err := checkConditions(ojson.NewDoc(data), contextJSON, op.Conditions, op.Logic)
 		if err != nil {
 			return nil, err
 		}

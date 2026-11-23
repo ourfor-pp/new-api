@@ -1149,9 +1149,12 @@ func TestManagerIntegrationHTTPContracts(t *testing.T) {
 	legacy := send("POST", "/token/", `{"operation_id":123,"name":"legacy-unknown-field","remain_quota":0,"expired_time":-1,"group":"default"}`)
 	require.Equal(t, 200, legacy.Code, legacy.Body.String())
 	assert.Contains(t, legacy.Body.String(), `"success":true`)
-	creation := `{"operation_id":"http_provision","name":"原生激活","remain_quota":50,"expired_time":-1,"model_limits":"sxh-chat","model_limits_enabled":true,"group":"default"}`
+	creation := `{"operation_id":"http_provision","name":"原生激活","remain_quota":50,"expired_time":-1,"model_limits":"sxh-chat","model_limits_enabled":true,"group":"default","allow_user_quota_query":false}`
 	first := send("POST", "/token/provisions", creation)
 	require.Equal(t, 201, first.Code, first.Body.String())
+	var provisioned model.Token
+	require.NoError(t, db.Where("user_id = ? AND name = ?", 7, "原生激活").First(&provisioned).Error)
+	assert.False(t, provisioned.AllowUserQuotaQuery, "幂等创建必须保留禁止查询所属账号额度的设置")
 	replay := send("POST", "/token/provisions", creation)
 	require.Equal(t, 200, replay.Code, replay.Body.String())
 	assert.JSONEq(t, first.Body.String(), replay.Body.String())

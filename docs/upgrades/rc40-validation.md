@@ -1,3 +1,19 @@
+## 2026-11-23 rc.51 联合候选准备
+
+候选分支 `sxh/rc51`，版本 `1.0.0-rc.51-sxh.1`。合并官方 rc.51 提交 `c9c6da278`；没有合并 rc.51 之后的整个 main。新功能包括按订单去重的 Token 充值和缓存恢复、幂等创建回执、只改元数据不覆盖消费额度的补丁、Manager 令牌快照及消费查询接口。用户确认这些功能尚未上线，本轮一起准备候选；生产发布须另行授权。
+
+原待提交 Go 改动保存为 `b9c733cc7`；原工作区文件及补丁备份在本地 `.tmp/rc51-integration/`。原 `sxh/rc45` 分支保留在 `2fd84e17b`，其中充值提交也尚未上线。本地价格方案不包含在候选中，也不据此调整线上价格。
+
+合并适配点：火山语音配置及 multipart 的 speech_options/时间戳数组保留；图片混合路由及逐次退款保留，同时接入提供商插件；multipart 删除条件接入上游 ojson；Token 充值版本栅栏与上游签名缓存并存，Redis 版本键使用同槽 hash tag，充值后刷新签名元数据并保留并发消费计数。原语音错误审计保留。新增提供商插件的图片接口已通过路由回归。
+
+已完成的数据库检查：SQLite 3.50.4、MySQL 8.0.46、PostgreSQL 16.15 上，Token 充值/消费/Manager 定向测试通过。三引擎分别验证全新数据库和从已发布 rc.45-sxh.1 `c8e1bdbf0` 生成的代表库升级，再连续启动新版两次；用户/令牌额度、渠道映射和语音设置、价格、日志、用户名及令牌Key唯一性保留，schema指纹稳定。MySQL/PostgreSQL 使用单独日志库，SQLite完整性检查通过。命令与日志：`.tmp/rc51-integration/run-migrations.py`、`migration-matrix.log`、`migration-results.json`、`db-feature-matrix.log`。这些是隔离合成库验证，不代表生产副本迁移及真实厂商验收。
+
+OWASP核对依据：ASVS 5.0.0，Authentication Cheat Sheet 和 Session Management Cheat Sheet（2026-11-23查阅）。本次合并关注服务端PAT权限与令牌归属、批量/参数上限、凭据不写入创建回执和使用明细、旧缓存签名失效后的数据库回源，以及充值重放和元数据更新不覆盖余额。对应检查使用现有Manager HTTP合约、TokenCredit/TokenUsage数据库及鉴权回归测试；不宣称对整个应用完成ASVS认证。
+
+参考：https://asvs.owasp.org/ 、https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html 、https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html 。
+
+尚未放行：生产数据副本升级/回滚演练、真实秘塔上传插件和上游生成/结算、火山TTS/ASR付费联调、Manager联合业务验收。生产数据库中的插件、渠道与价格不随Git分支迁移；部署前须另行备份并核对。上游敏感词配置迁移、72小时任务超时和系统任务默认保留30天的变化需纳入发布及回滚计划。根模块全量 `GOMAXPROCS=2 go test -p 2 -timeout 10m ./...`、定向 race、relaykit/tokenkit 各自 `GOWORK=off go build ./...` 均通过；前端 Bun 1.4.4 安装锁文件、1495 文件类型检查和生产构建通过，完整前端测试继续运行。不能把本地构建与合成库结果当作生产放行。
+
 ## 2026-10-20 正式上线与稳定分支
 
 北京时间 15:55 完成 rc.22-sxh.9 → `1.0.0-rc.45-sxh.1` 切换，生产镜像为 `local/new-api:1.0.0-rc.45-sxh.1-c8e1bdbf0`。连续空窗 78.572 秒，旧容器停止至新服务健康 3.629 秒，未触发回滚。发布后核对通过：应用版本、挂载、原渠道配置和价格保留，Manager/Nginx 未重启，严重日志错误为 0。切换前备份为 `before-cutover.db`，与下方候选准备阶段的备份区分。

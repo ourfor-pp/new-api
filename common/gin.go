@@ -1,7 +1,6 @@
 package common
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"maps"
@@ -142,74 +141,52 @@ func CleanupBodyStorage(c *gin.Context) {
 }
 
 func UnmarshalBodyReusable(c *gin.Context, v any) error {
+	return unmarshalBodyReusable(c, v, false)
+}
+
+// UnmarshalBodyReusableNoCopy borrows from immutable memory bodies and decodes
+// disk bodies through a file reader. Clone the decoded request before applying
+// per-attempt edits, including edits to raw JSON, so retries keep their input.
+func UnmarshalBodyReusableNoCopy(c *gin.Context, v any) error {
+	return unmarshalBodyReusable(c, v, true)
+}
+
+func unmarshalBodyReusable(c *gin.Context, v any, noCopy bool) error {
 	storage, err := GetBodyStorage(c)
 	if err != nil {
 		return err
 	}
 	contentType := c.Request.Header.Get("Content-Type")
 
-	// disk-backed JSON: stream-decode directly from the file to avoid
-	// materializing the entire payload back into a transient []byte
-	// (diskStorage.Bytes() would ReadFull the whole file into the heap).
-	if storage.IsDisk() && strings.HasPrefix(contentType, "application/json") {
-		if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
-			return seekErr
-		}
-		if err := DecodeJson(storage, v); err != nil {
-			return err
-		}
-		if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
-			return seekErr
-		}
-		c.Request.Body = io.NopCloser(storage)
-		return nil
-	}
-	if strings.Contains(contentType, gin.MIMEMultipartPOSTForm) {
-		form, formErr := ParseMultipartFormReusable(c)
-		if formErr != nil {
-			return formErr
-		}
-		defer form.RemoveAll()
-		formMap := make(map[string]any, len(form.Value))
-		timestampGranularities := append(
-			append([]string(nil), form.Value["timestamp_granularities"]...),
-			form.Value["timestamp_granularities[]"]...,
-		)
-		for key, values := range form.Value {
-			if key == "timestamp_granularities" || key == "timestamp_granularities[]" {
-				continue
+	switch {
+	case strings.HasPrefix(contentType, "application/json"):
+		if storage.IsDisk() {
+			// Seek lets the decoder read large values through a bounded window.
+			reader, readErr := storage.NewReader()
+			if readErr != nil {
+				return readErr
 			}
-			if key == "speech_options" && len(values) == 1 {
-				var speechOptions any
-				if err := Unmarshal([]byte(values[0]), &speechOptions); err != nil {
-					return fmt.Errorf("speech_options must be a JSON object: %w", err)
-				}
-				formMap[key] = speechOptions
-				continue
+			defer reader.Close()
+			err = DecodeJsonBody(reader, v)
+		} else {
+			requestBody, readErr := storage.Bytes()
+			if readErr != nil {
+				return readErr
 			}
-			if len(values) == 1 {
-				formMap[key] = values[0]
+			if noCopy {
+				err = UnmarshalNoCopy(requestBody, v)
 			} else {
-				formMap[key] = values
+				err = Unmarshal(requestBody, v)
 			}
 		}
-		if len(timestampGranularities) > 0 {
-			formMap["timestamp_granularities"] = timestampGranularities
+	case strings.Contains(contentType, gin.MIMEPOSTForm):
+		requestBody, readErr := storage.Bytes()
+		if readErr != nil {
+			return readErr
 		}
-		return processFormMap(formMap, v)
-	}
-
-	requestBody, err := storage.Bytes()
-	if err != nil {
-		return err
-	}
-	if strings.HasPrefix(contentType, "application/json") {
-		err = Unmarshal(requestBody, v)
-	} else if strings.Contains(contentType, gin.MIMEPOSTForm) {
 		err = parseFormData(requestBody, v)
-	} else {
-		// skip for now
-		// TODO: someday non json request have variant model, we will need to implementation this
+	case strings.Contains(contentType, gin.MIMEMultipartPOSTForm):
+		err = parseMultipartFormData(c, v)
 	}
 	if err != nil {
 		return err
@@ -267,8 +244,8 @@ func isPresetUpstreamHost(address string) bool {
 // upstream the admin configured for the selected channel and the proxies its
 // requests may go through. Preset default base URLs are public and stay
 // readable. The origin actually requested only counts for a configured base
-// URL or an Advanced Custom channel, whose routes may target absolute URLs;
-// other adaptors build official endpoints themselves.
+// URL or an Advanced Custom or provider plugin channel, whose routes may
+// target absolute URLs; other adaptors build official endpoints themselves.
 func UpstreamAddresses(c *gin.Context) []string {
 	// A channel without its own proxy dials through the environment proxy.
 	environmentProxy := httpproxy.FromEnvironment()
@@ -278,7 +255,8 @@ func UpstreamAddresses(c *gin.Context) []string {
 	}
 	baseURL := strings.TrimSpace(GetContextKeyString(c, constant.ContextKeyChannelBaseUrl))
 	candidates = append(candidates, baseURL)
-	if GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAdvancedCustom || (baseURL != "" && !isPresetUpstreamHost(baseURL)) {
+	providerPlugin, _ := GetContextKey(c, constant.ContextKeyProviderPlugin)
+	if GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAdvancedCustom || providerPlugin != nil || (baseURL != "" && !isPresetUpstreamHost(baseURL)) {
 		candidates = append(candidates, GetContextKeyString(c, constant.ContextKeyUpstreamRequestOrigin))
 	}
 	addresses := make([]string, 0, len(candidates))
@@ -415,7 +393,6 @@ func ParseMultipartFormReusable(c *gin.Context) (*multipart.Form, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	// Use the original Content-Type saved on first call to avoid boundary
 	// mismatch when callers overwrite c.Request.Header after multipart rebuild.
 	var contentType string
@@ -430,14 +407,20 @@ func ParseMultipartFormReusable(c *gin.Context) (*multipart.Form, error) {
 		return nil, err
 	}
 
-	if _, err = storage.Seek(0, io.SeekStart); err != nil {
+	body, err := storage.NewReader()
+	if err != nil {
 		return nil, err
 	}
-	reader := multipart.NewReader(ReaderOnly(storage), boundary)
+	defer body.Close()
+	reader := multipart.NewReader(body, boundary)
 	form, err := reader.ReadForm(multipartMemoryLimit())
+	if err != nil {
+		return nil, err
+	}
 
 	// Reset request body
 	if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
+		_ = form.RemoveAll()
 		return nil, seekErr
 	}
 	c.Request.Body = io.NopCloser(storage)
@@ -481,30 +464,38 @@ func parseFormData(data []byte, v any) error {
 	return processFormMap(formMap, v)
 }
 
-func parseMultipartFormData(c *gin.Context, data []byte, v any) error {
-	var contentType string
-	if saved, ok := c.Get("_original_multipart_ct"); ok {
-		contentType = saved.(string)
-	} else {
-		contentType = c.Request.Header.Get("Content-Type")
-		c.Set("_original_multipart_ct", contentType)
-	}
-	boundary, err := parseBoundary(contentType)
+func parseMultipartFormData(c *gin.Context, v any) error {
+	form, err := ParseMultipartFormReusable(c)
 	if err != nil {
 		if errors.Is(err, errBoundaryNotFound) {
-			return Unmarshal(data, v) // Fallback to JSON
+			storage, err := GetBodyStorage(c)
+			if err != nil {
+				return err
+			}
+			reader, err := storage.NewReader()
+			if err != nil {
+				return err
+			}
+			defer reader.Close()
+			return DecodeJsonBody(reader, v)
 		}
-		return err
-	}
-
-	reader := multipart.NewReader(bytes.NewReader(data), boundary)
-	form, err := reader.ReadForm(multipartMemoryLimit())
-	if err != nil {
 		return err
 	}
 	defer form.RemoveAll()
 	formMap := make(map[string]any)
+	granularities := append(append([]string(nil), form.Value["timestamp_granularities"]...), form.Value["timestamp_granularities[]"]...)
 	for key, vals := range form.Value {
+		if key == "timestamp_granularities" || key == "timestamp_granularities[]" {
+			continue
+		}
+		if key == "speech_options" && len(vals) == 1 {
+			var options any
+			if err := Unmarshal([]byte(vals[0]), &options); err != nil {
+				return fmt.Errorf("speech_options must be a JSON object: %w", err)
+			}
+			formMap[key] = options
+			continue
+		}
 		if len(vals) == 1 {
 			formMap[key] = vals[0]
 		} else {
@@ -512,6 +503,9 @@ func parseMultipartFormData(c *gin.Context, data []byte, v any) error {
 		}
 	}
 
+	if len(granularities) > 0 {
+		formMap["timestamp_granularities"] = granularities
+	}
 	return processFormMap(formMap, v)
 }
 

@@ -214,6 +214,11 @@ return 1`
 				return errors.New("充值缓存等待同步")
 			}
 		}
+		// Refresh signed metadata after changing the revision/status; retain
+		// Redis quota counters, including concurrent consumption.
+		if _, err := cacheInitToken(token); err != nil {
+			return err
+		}
 	}
 	now := time.Now().UTC()
 	result := DB.WithContext(ctx).Model(&TokenCredit{}).Where("id = ? AND status = ?", op.ID, "cache_pending").Updates(map[string]any{"status": "completed", "completed_at": now})
@@ -226,7 +231,7 @@ return 1`
 }
 
 func getTokenCreditRevisionKey(key string) string {
-	return "token:credit-revision:" + common.GenerateHMAC(key)
+	return "token:credit-revision:{" + getTokenCacheKey(key) + "}"
 }
 
 func flushTokenQuotaBatch(id int) error {
