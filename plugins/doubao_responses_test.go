@@ -1329,7 +1329,22 @@ func TestDoubaoSeedream55(t *testing.T) {
 		_, err := decode(map[string]any{"prompt": "cup", "watermark": nil})
 		require.ErrorContains(t, err, "watermark must be a boolean")
 	})
-	for key, val := range map[string]any{"n": 2, "mask": ref, "stream": true, "sequential_image_generation": "auto", "layer_decomposition": true, "quality": "ultra"} {
+	t.Run("transparency cannot hide an invalid format", func(t *testing.T) {
+		for _, format := range []any{"webp", nil, 42} {
+			_, err := decode(map[string]any{"prompt": "cup", "background": "transparent", "output_format": format})
+			require.ErrorContains(t, err, "output_format")
+		}
+	})
+	t.Run("channel ceiling applies to settlement without dropping input usage", func(t *testing.T) {
+		for _, size := range []string{"2611x1000", "3840x2160"} {
+			result, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"model": alias, "upstreamModel": target, "config": capped}, map[string]any{}, map[string]any{
+				"data": []any{map[string]any{"url": ref, "size": size}}, "usage": map[string]any{"input_images": 2, "generated_images": 1},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, map[string]any{"images_small": 1.0, "images_medium": 0.0, "images_large": 0.0, "input_images": 2.0}, alibabaObject(t, result))
+		}
+	})
+	for key, val := range map[string]any{"n": 2, "mask": ref, "stream": true, "sequential_image_generation": "auto", "layer_decomposition": true, "layer_decomposition_options": map[string]any{"max_images": 2}, "quality": "ultra"} {
 		_, err := decode(map[string]any{"prompt": "cup", key: val})
 		require.ErrorContains(t, err, key)
 	}
@@ -1372,7 +1387,7 @@ func TestSeedream55MappedSubmissions(t *testing.T) {
 				decoded, err = plugin.Engine.CallPath(t.Context(), "native", []string{"createImage"}, ctx)
 			} else {
 				ctx["upstreamModel"] = target
-				for k, v := range map[string]any{"n": 2, "mask": "https://example.org/mask.png"} {
+				for k, v := range map[string]any{"n": 2, "mask": "https://example.org/mask.png", "layer_decomposition_options": map[string]any{"max_images": 2}} {
 					req[k] = v
 					_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{route, "decodeRequest"}, ctx)
 					require.ErrorContains(t, err, k)
@@ -1518,6 +1533,22 @@ func TestSeedream55SingleOutput(t *testing.T) {
 	require.NoError(t, jpeg.Encode(&jpg, image.NewGray(image.Rect(0, 0, 1, 1)), nil))
 	encodedJPEG := base64.StdEncoding.EncodeToString(jpg.Bytes())
 	const url = "https://example.org/one.png"
+	t.Run("reject damaged inline bytes before settlement", func(t *testing.T) {
+		raw, err := base64.StdEncoding.DecodeString(seedreamPNG)
+		require.NoError(t, err)
+		corrupt := bytes.Clone(raw)
+		corrupt[43] ^= 1
+		for _, bad := range [][]byte{raw[:48], corrupt, jpg.Bytes()[:jpg.Len()-2]} {
+			item := map[string]any{"b64_json": base64.StdEncoding.EncodeToString(bad)}
+			resp := map[string]any{"body": map[string]any{"data": []any{item}}}
+			_, err = plugin.Engine.Call(t.Context(), "parseSubmitResponse", ctx, resp)
+			require.ErrorContains(t, err, "invalid or incomplete image")
+			item["url"] = url
+			value, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", ctx, resp)
+			require.NoError(t, err)
+			assert.Equal(t, []any{map[string]any{"url": url}}, alibabaObject(t, alibabaObject(t, value)["taskData"])["data"])
+		}
+	})
 	t.Run("conflicting dimensions preserve estimate", func(t *testing.T) {
 		body := map[string]any{"data": []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": seedreamPNG, "size": "1152x864"}}}
 		usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, body)

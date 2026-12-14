@@ -12,6 +12,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"image/jpeg"
+	"image/png"
 	"maps"
 	"math"
 	"net/url"
@@ -211,6 +213,15 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
 			}
 			return encodeDigest(r, signature, encoding)
 		}),
+		"isValidImageBase64": runtime.Function("isValidImageBase64", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			call := currentCall()
+			value := moejs.Arg(args, 0)
+			if call == nil || call.checkedImage || !value.IsString() {
+				return moejs.Bool(false), nil
+			}
+			call.checkedImage = true
+			return moejs.Bool(validInlineImage(value.AsString().GoString())), nil
+		}),
 		"base64": runtime.Function("base64", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			value, err := stringValue(r, moejs.Arg(args, 0))
 			if err != nil {
@@ -314,6 +325,18 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
 		return err
 	}
 	console, err := namespaceObject(r, map[string]moejs.Value{
+		"warn": runtime.Function("warn", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			call, warn := currentCall(), hostConfig().Warn
+			code := moejs.Arg(args, 0)
+			if call != nil && warn != nil && !call.warned && code.IsString() {
+				event := code.AsString().GoString()
+				if len(event) > 0 && len(event) <= 64 && strings.Trim(event, "abcdefghijklmnopqrstuvwxyz0123456789_") == "" {
+					call.warned = true
+					warn(call.ctx, "task_plugin plugin=%q event=%s", identity(), event)
+				}
+			}
+			return moejs.Undefined(), nil
+		}),
 		"log": runtime.Function("log", 0, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			parts := make([]string, len(args))
 			for i, argument := range args {
@@ -497,4 +520,26 @@ func signVolcV4(request volcSignRequest, now func() time.Time) (map[string]strin
 		"X-Date":           xDate,
 		"X-Content-Sha256": hex.EncodeToString(bodyHash[:]),
 	}, nil
+}
+
+// Bound the decoded raster before allocating it. A valid header alone does
+// not establish that the compressed pixels and final markers are complete.
+func validInlineImage(encoded string) bool {
+	if len(encoded) == 0 || len(encoded) > 64<<20 || strings.ContainsAny(encoded, "\r\n") {
+		return false
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	decodeConfig, decode := png.DecodeConfig, png.Decode
+	if bytes.HasPrefix(raw, []byte{0xff, 0xd8}) {
+		decodeConfig, decode = jpeg.DecodeConfig, jpeg.Decode
+	}
+	config, err := decodeConfig(bytes.NewReader(raw))
+	if err != nil || config.Width < 1 || config.Height < 1 || config.Width > 16384 || config.Height > 16384 || config.Width > 8294400/config.Height {
+		return false
+	}
+	_, err = decode(bytes.NewReader(raw))
+	return err == nil
 }

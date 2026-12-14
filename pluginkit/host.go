@@ -84,6 +84,8 @@ type Host struct {
 	// Debug receives the console output of plugins and other debug lines;
 	// nil discards them.
 	Debug func(ctx context.Context, format string, args ...any)
+	// Warn receives plugin event codes without request or response content.
+	Warn func(ctx context.Context, format string, args ...any)
 }
 
 var defaultHost = Host{

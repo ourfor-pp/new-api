@@ -75,11 +75,13 @@ func WithFetcher(ctx context.Context, fetcher Fetcher) context.Context {
 // see it. The engine sets it for one call and clears it when the call ends,
 // so an idle pooled runtime keeps no request data.
 type runtimeCall struct {
-	engine  *Engine
-	runtime *moejs.Runtime
-	ctx     context.Context
-	hook    string
-	fetcher Fetcher
+	checkedImage bool
+	warned       bool
+	engine       *Engine
+	runtime      *moejs.Runtime
+	ctx          context.Context
+	hook         string
+	fetcher      Fetcher
 	// transform is the context of a stage hook call, nil for other hooks.
 	transform *TransformContext
 	watchdog  *runtimeWatchdog

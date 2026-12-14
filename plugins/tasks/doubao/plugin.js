@@ -340,7 +340,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.1",
+  version: "1.5.2",
   channelConfig: {
     type: "object",
     properties: {
@@ -348,7 +348,7 @@ export const meta = {
         type: "boolean",
         default: false,
         title: { en: "Limit Seedream 5.5 output to the first tier", zh: "限制 Seedream 5.5 输出为第一档" },
-        description: { en: "Scale down outputs above 2.61 MP and use 1.5K for automatic sizing", zh: "等比缩小超过 261 万像素的输出，自动尺寸使用 1.5K" },
+        description: { en: "Use 1.5K for auto, scale down large requests and cap billing at the first output tier", zh: "自动尺寸使用 1.5K，大图等比缩小，输出结算封顶第一档" },
       },
     },
   },
@@ -631,7 +631,6 @@ function convertImage(ctx) {
     delete body.n;
     delete body.quality;
     if (body.background === "auto") delete body.background;
-    if (body.background === "transparent") body.output_format = "png";
   }
   // Seedream 5.0 lite, 4.5 and 4.0 stream each image as it is generated; Ark
   // answers for the other models.
@@ -664,6 +663,7 @@ function convertImage(ctx) {
     if (body.output_format !== "png" && body.output_format !== "jpeg") throw new Error("output_format must be png or jpeg");
     if (!profile.outputFormat) throw new Error("output_format is not supported by this model");
   }
+  if (profile === SEEDREAM_55 && body.background === "transparent") body.output_format = "png";
   // Only 5.0 pro and flash require a single input for transparency.
   if (body.background !== undefined) {
     if (body.background !== "opaque" && body.background !== "transparent") throw new Error("background must be opaque or transparent");
@@ -786,7 +786,7 @@ function imagePayloads(body) {
 // parseable size keep the submit-time tier estimate, except on single-tier
 // models where every payload is the upper tier; usage.input_images replaces
 // the estimated reference count only when it is a bounded integer.
-function imageUsage(body, profile) {
+function imageUsage(body, profile, config) {
   const usage = body.usage || {};
   if (profile === SEEDREAM_55) {
     const payloads = seedream55Images(body);
@@ -794,6 +794,11 @@ function imageUsage(body, profile) {
     const dims = imageSizePixels(payloads[0].size);
     const measured = dims && dims.pixels >= profile.minPixels && dims.pixels <= profile.maxPixels &&
       dims.width <= dims.height * 16 && dims.height <= dims.width * 16 ? seedream55Output(dims.pixels) : {};
+    if (config && config.seedream55_small_only === true && (measured.images_medium || measured.images_large)) {
+      // Preserve the actual dimensions in the result, but cap the customer's bill.
+      if (typeof console.warn === "function") console.warn("image_above_channel_tier");
+      Object.assign(measured, seedream55Output(IMAGE_TIER_MAX_PIXELS));
+    }
     if (Number.isInteger(usage.input_images) && usage.input_images >= 0 && usage.input_images <= profile.maxReferenceImages)
       measured.input_images = usage.input_images;
     return measured;
@@ -960,6 +965,8 @@ export const native = {
 export function buildSubmitRequest(ctx) {
   if (imageTask(ctx)) {
     const converted = convertImage(ctx);
+    if (imageProfile(ctx) === SEEDREAM_55 && converted.body.response_format === "b64_json" && typeof utils.isValidImageBase64 !== "function")
+      throw new Error("Seedream 5.5 inline images require gateway image validation support");
     const streaming = converted.body.stream === true;
     return {
       url: apiRoot(ctx) + "/api/v3/images/generations",
@@ -1047,6 +1054,15 @@ export function parseSubmitResponse(ctx, resp) {
     const is55 = imageProfile(ctx) === SEEDREAM_55;
     const payloads = is55 ? seedream55Images(body) : deliveredImages(body);
     if (is55 && payloads.length > 1) throw new Error("Seedream 5.5 returned multiple images for a single request");
+    // Validate inline bytes once, before success can trigger settlement. An
+    // independent URL remains usable even when the inline alternative is bad.
+    if (is55 && payloads.length === 1 && payloads[0].b64_json) {
+      const item = payloads[0];
+      if (typeof utils.isValidImageBase64 !== "function" || !utils.isValidImageBase64(item.b64_json)) {
+        if (!item.url) throw new Error("Seedream 5.5 returned an invalid or incomplete image");
+        delete item.b64_json;
+      }
+    }
     // The synchronous API has no vendor task; keep the host-issued public id.
     const taskId = trimmed(ctx.publicTaskId);
     if (!payloads.length) {
@@ -1190,7 +1206,7 @@ export function buildContentRequest(ctx) {
 }
 
 export function extractUsageOnComplete(task, taskResult, body) {
-  if (imageTask(task)) return imageUsage(body || {}, imageProfile(task));
+  if (imageTask(task)) return imageUsage(body || {}, imageProfile(task), task.config);
   if (!body || body.status !== "succeeded") return {};
   const facts = {};
   const usage = body.usage || {};
@@ -1254,6 +1270,8 @@ export const protocols = {
         const listed = Array.isArray(req.image) ? req.image : req.image === undefined ? [] : [req.image];
         const images = [];
         const is55 = imageProfile({ upstreamModel: ctx.upstreamModel, model: model }) === SEEDREAM_55;
+        if (is55 && req.layer_decomposition_options !== undefined)
+          throw new Error("layer_decomposition_options is not supported by Seedream 5.5");
         if (is55 && req.n !== undefined && req.n !== 1) throw new Error("n must be 1");
         if (is55 && req.mask !== undefined) throw new Error("mask is not supported");
         for (const image of listed.concat(req.images || [], input.images)) {
@@ -1385,6 +1403,8 @@ export const protocols = {
       if (req.response_format !== undefined && req.response_format !== "url" && req.response_format !== "b64_json")
         throw new Error("response_format must be url or b64_json");
       if (is55 && req.n !== undefined && req.n !== 1) throw new Error("n must be 1");
+      if (is55 && req.layer_decomposition_options !== undefined)
+        throw new Error("layer_decomposition_options is not supported by Seedream 5.5");
       if (is55 && req.quality !== undefined && !["auto", "low", "medium", "high"].includes(req.quality))
         throw new Error("quality must be auto, low, medium or high");
       // Seedream has no per-request image count; multiple images come from group generation.
