@@ -1,9 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
 	"net/http"
 	"strings"
 	"time"
@@ -187,6 +190,9 @@ func serveTaskPluginImageAttempt(c *gin.Context, pinned pluginruntime.PinnedEndp
 				continue
 			}
 			_, encoded, downloadErr := deps.downloadImage(url)
+			if downloadErr == nil && !validDownloadedImage(encoded) {
+				downloadErr = errors.New("invalid or incomplete downloaded image")
+			}
 			if downloadErr != nil {
 				logger.LogWarn(c, common.LogText("task protocol image download failed; returning the upstream URL instead of b64_json: %s", common.MaskSensitiveInfo(downloadErr.Error(), common.UpstreamAddresses(c)...)))
 				continue
@@ -195,6 +201,24 @@ func serveTaskPluginImageAttempt(c *gin.Context, pinned pluginruntime.PinnedEndp
 		}
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+// The download may have returned an error page or truncated pixels with HTTP
+// 200. Bound allocations before decoding, allowing up to a square 4K raster.
+func validDownloadedImage(encoded string) bool {
+	if len(encoded) == 0 || len(encoded) > 64<<20 {
+		return false
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 16384 || cfg.Height > 16384 || cfg.Width > (4096*4096)/cfg.Height {
+		return false
+	}
+	_, _, err = image.Decode(bytes.NewReader(raw))
+	return err == nil
 }
 
 // waitTaskPluginImageTask polls an asynchronous image task inside the client

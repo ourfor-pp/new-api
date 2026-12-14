@@ -76,14 +76,20 @@ func TestInlineImageValidationAndWarningBudgets(t *testing.T) {
         console.warn("invalid event");
         console.warn("image_above_channel_tier");
         console.warn("duplicate");
-        return [utils.isValidImageBase64(image), utils.isValidImageBase64(image)];
+        return [utils.isValidImageBase64(image), utils.imageSizeBase64(image)];
+    }
+    export function size(image) {
+        return [utils.imageSizeBase64(image), utils.isValidImageBase64(image)];
     }`, Options{Key: "test", Version: "1.0.0"})
 	require.NoError(t, err)
 	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 	for range 2 {
 		result, err := engine.Call(t.Context(), "check", png)
 		require.NoError(t, err)
-		assert.Equal(t, []any{true, false}, result)
+		assert.Equal(t, []any{true, ""}, result)
+		result, err = engine.Call(t.Context(), "size", png)
+		require.NoError(t, err)
+		assert.Equal(t, []any{"1x1", false}, result)
 	}
 	assert.Equal(t, []string{"image_above_channel_tier", "image_above_channel_tier"}, events)
 }

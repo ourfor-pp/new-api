@@ -1666,18 +1666,22 @@ func imageProtocolTestOutcome(info *relaycommon.RelayInfo, status model.TaskStat
 	return &taskSubmissionOutcome{Result: &relay.TaskSubmitResult{}, Task: task, RelayInfo: info}
 }
 
+const downloadedPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
 // The OpenAI Images protocol answers synchronously: an immediate result is
 // rendered by the plugin, `created` is host-filled, and response_format
 // b64_json inlines each URL while keeping the URL.
 func TestServeTaskPluginImageProtocolRendersImmediateResultAndInlinesBase64(t *testing.T) {
 	for _, tc := range []struct {
-		name, responseFormat string
-		downloadErr          error
-		wantB64              []any
+		name, responseFormat, downloaded string
+		downloadErr                      error
+		wantB64                          []any
 	}{
-		{"url", "", nil, []any{nil, nil}},
-		{"b64_json", "b64_json", nil, []any{"QUFB", "QUFB"}},
-		{"b64_json download failure keeps the URL", "b64_json", errors.New("blocked"), []any{nil, nil}},
+		{"url", "", "", nil, []any{nil, nil}},
+		{"b64_json", "b64_json", downloadedPNG, nil, []any{downloadedPNG, downloadedPNG}},
+		{"non-image", "b64_json", "QUFB", nil, []any{nil, nil}},
+		{"truncated PNG", "b64_json", downloadedPNG[:64], nil, []any{nil, nil}},
+		{"b64_json download failure keeps the URL", "b64_json", "", errors.New("blocked"), []any{nil, nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned := imageProtocolTestEndpoint(t)
@@ -1689,7 +1693,7 @@ func TestServeTaskPluginImageProtocolRendersImmediateResultAndInlinesBase64(t *t
 				if tc.downloadErr != nil {
 					return "", "", tc.downloadErr
 				}
-				return "image/png", "QUFB", nil
+				return "image/png", tc.downloaded, nil
 			}
 			deps.submit = func(_ *gin.Context, info *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
 				return imageProtocolTestOutcome(info, model.TaskStatusSuccess, "https://cdn.example/1.png", "https://cdn.example/2.png"), nil
@@ -1839,7 +1843,7 @@ func TestServeTaskPluginImageProtocolAppliesChannelOverrides(t *testing.T) {
 			var finalAdaptor *taskjsplugin.TaskAdaptor
 			deps.downloadImage = func(string) (string, string, error) {
 				downloads++
-				return "image/png", "QUFB", nil
+				return "image/png", downloadedPNG, nil
 			}
 			deps.submit = func(c *gin.Context, info *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
 				info.PublicTaskID = "task_image"
@@ -1979,7 +1983,7 @@ func TestServeTaskPluginImageProtocolAppliesChannelOverrides(t *testing.T) {
 			if tc.inlineImage != "" {
 				wantURL, wantB64 = "", tc.inlineImage
 			} else if tc.wantB64 {
-				wantB64, wantDownloads = "QUFB", 1
+				wantB64, wantDownloads = downloadedPNG, 1
 			}
 			assert.Equal(t, wantDownloads, downloads)
 			assert.Equal(t, wantB64, response.Data[0].B64)

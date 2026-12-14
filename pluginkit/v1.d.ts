@@ -24,6 +24,8 @@ export interface HostUtils {
   base64URLDecode(value: string): string;
   /** Fully decode one PNG or JPEG per hook call after bounding its dimensions. */
   isValidImageBase64?(value: string): boolean;
+  /** Returns WIDTHxHEIGHT or an empty string. Shares the per-hook check with isValidImageBase64. */
+  imageSizeBase64?(value: string): string;
   volcSignV4(request: {method: string; url: string; headers?: Record<string, string>; body?: string; accessKey: string; secretKey: string; region?: string; service?: string; timestamp?: number}): Record<string, string>;
   /** Sends a synchronous request and returns redirects to the caller.
    * Driver hooks can read from the channel Base URL host and allowedHosts. login, refresh, revoke, exchangeKey and scheduled can also POST.

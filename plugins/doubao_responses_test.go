@@ -1549,6 +1549,49 @@ func TestSeedream55SingleOutput(t *testing.T) {
 			assert.Equal(t, []any{map[string]any{"url": url}}, alibabaObject(t, alibabaObject(t, value)["taskData"])["data"])
 		}
 	})
+	t.Run("settle only from usable payloads", func(t *testing.T) {
+		encode := func(w, h int) string {
+			var buf bytes.Buffer
+			require.NoError(t, jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, w, h)), nil))
+			return base64.StdEncoding.EncodeToString(buf.Bytes())
+		}
+		small, large := encode(1152, 864), encode(3840, 2160)
+		bad := map[string]any{"b64_json": seedreamPNG[:64], "size": "3840x2160"}
+		for _, tc := range []struct {
+			name       string
+			data       []any
+			size, tier string
+		}{
+			{"overstated", []any{map[string]any{"b64_json": small, "size": "3840x2160"}}, "1152x864", "images_small"},
+			{"understated split", []any{map[string]any{"b64_json": large}, map[string]any{"url": url, "size": "1152x864"}}, "3840x2160", "images_large"},
+			{"no label", []any{map[string]any{"b64_json": encode(2048, 2048)}}, "2048x2048", "images_medium"},
+			{"broken first", []any{bad, map[string]any{"url": url}}, "", ""},
+			{"broken last", []any{map[string]any{"url": url, "size": "1152x864"}, bad}, "1152x864", "images_small"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				v, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", ctx, map[string]any{"body": map[string]any{"data": tc.data}})
+				require.NoError(t, err)
+				taskData := alibabaObject(t, alibabaObject(t, v)["taskData"])
+				entries := taskData["data"].([]any)
+				require.Len(t, entries, 1)
+				item := entries[0].(map[string]any)
+				size, _ := item["size"].(string)
+				assert.Equal(t, tc.size, size)
+				if item["b64_json"] == nil {
+					assert.Equal(t, url, item["url"])
+				}
+				usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, taskData)
+				require.NoError(t, err)
+				if tc.tier == "" {
+					assert.Empty(t, usage)
+					return
+				}
+				want := map[string]any{"images_small": 0.0, "images_medium": 0.0, "images_large": 0.0}
+				want[tc.tier] = 1.0
+				assert.Equal(t, want, alibabaObject(t, usage))
+			})
+		}
+	})
 	t.Run("conflicting dimensions preserve estimate", func(t *testing.T) {
 		body := map[string]any{"data": []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": seedreamPNG, "size": "1152x864"}}}
 		usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, body)
@@ -1594,9 +1637,13 @@ func TestSeedream55SingleOutput(t *testing.T) {
 			rendered, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "render"}, ctx, task)
 			require.NoError(t, err)
 			assert.Equal(t, []any{tc.want}, alibabaObject(t, rendered)["data"])
-			usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, body)
+			usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, task["data"])
 			require.NoError(t, err)
-			assert.Equal(t, map[string]any{"images_small": 0.0, "images_medium": 0.0, "images_large": 1.0}, alibabaObject(t, usage))
+			if tc.want["b64_json"] != nil {
+				assert.Equal(t, map[string]any{"images_small": 1.0, "images_medium": 0.0, "images_large": 0.0}, alibabaObject(t, usage))
+			} else {
+				assert.Equal(t, map[string]any{"images_small": 0.0, "images_medium": 0.0, "images_large": 1.0}, alibabaObject(t, usage))
+			}
 		})
 	}
 }
