@@ -232,16 +232,13 @@ func PrepareTaskPluginRoute() gin.HandlerFunc {
 			if !allowed {
 				reason, detail = "model_not_allowed", fmt.Sprintf("model %q is not allowed on this route", claimedModel)
 			} else {
-				value, text, callErr := candidate.Plugin.Engine.CallPathWithMemberJSON(
-					c.Request.Context(), 0, candidate.Plugin.Meta.JSONTextMember("requestBody"),
-					"native", []string{candidate.Route.Decode}, candidateContext.JSValueFor(candidate.Plugin.Meta),
-				)
+				decoded, callErr := candidate.Plugin.CallRouteDecode(c.Request.Context(), 0, candidate.Route.Decode, candidateContext)
 				if callErr != nil {
 					reason, detail = "hook_failed", taskPluginHookDetail(callErr)
 				} else {
-					result, _ = value.(map[string]any)
-					bodyText = text
-					intent, reason, detail = checkTaskPluginRouteIntent(pinned.Generation, candidate, value)
+					result = decoded.Result
+					bodyText = decoded.RequestBodyText
+					intent, reason, detail = checkTaskPluginRouteIntent(pinned.Generation, candidate, decoded.Value)
 				}
 			}
 			if reason == "" && intent.kind == string(pluginruntime.RouteTypeQuery) {
@@ -880,12 +877,8 @@ func PreparePinnedTaskPluginEndpoint(c *gin.Context) {
 		candidateContext.Operation = candidate.Operation.Name
 		// Parsing belongs to durable submission; disconnecting only stops
 		// the later Responses observation.
-		resolvedValue, requestBodyText, callErr := candidate.Plugin.Engine.CallPathWithMemberJSON(
-			context.WithoutCancel(c.Request.Context()), pluginruntime.DefaultCallTimeout,
-			candidate.Plugin.Meta.JSONTextMember("requestBody"),
-			"protocols", []string{candidate.Protocol, "decodeRequest"}, candidateContext.JSValueFor(candidate.Plugin.Meta),
-		)
-		result, resultOK := resolvedValue.(map[string]any)
+		decoded, callErr := candidate.Plugin.CallProtocolDecode(context.WithoutCancel(c.Request.Context()), pluginruntime.DefaultCallTimeout, candidate.Protocol, candidateContext)
+		result, resultOK, requestBodyText := decoded.Result, decoded.Result != nil, decoded.RequestBodyText
 		detail := ""
 		reason := ""
 		if callErr != nil {
@@ -1949,7 +1942,7 @@ func PrepareImageChannelEndpoint(c *gin.Context) {
 	previous := value.(pluginruntime.PinnedEndpoint)
 	channel, _, selectErr := service.SelectChannelForRequest(c, previous.Model, &service.RetryParam{Ctx: c})
 	if selectErr != nil {
-		abortWithOpenAiMessage(c, selectErr.StatusCode, noAvailableChannelMessage(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup), previous.Model))
+		abortWithOpenAiMessage(c, selectErr.StatusCode, noAvailableChannelMessage(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup), previous.Model, selectErr.MessageID))
 		return
 	}
 	if err := SetupContextForSelectedChannel(c, channel, previous.Model); err != nil {
@@ -1971,7 +1964,7 @@ func PrepareImageChannelEndpoint(c *gin.Context) {
 			return
 		}
 	}
-	abortWithOpenAiMessage(c, http.StatusBadRequest, noAvailableChannelMessage(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup), previous.Model))
+	abortWithOpenAiMessage(c, http.StatusBadRequest, noAvailableChannelMessage(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup), previous.Model, i18n.MsgDistributorNoAvailableChannel))
 }
 
 func pinImageChannelEndpoint(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
@@ -2025,8 +2018,7 @@ func pinImageChannelEndpoint(c *gin.Context, channel *model.Channel, modelName s
 		if channel.Type == constant.ChannelTypeTaskPlugin || channel.Type == constant.ChannelTypeNewAPI {
 			matches = channel.GetSetting().BindsTaskPlugin(candidate.Plugin.Meta.Key)
 		} else {
-			owner, _ := generation.GetByChannelType(channel.Type)
-			matches = owner == candidate.Plugin
+			matches = slices.Contains(generation.PluginsByChannelType(channel.Type), candidate.Plugin)
 		}
 		if matches {
 			bound = append(bound, candidate)
@@ -2051,7 +2043,7 @@ func pinImageChannelEndpoint(c *gin.Context, channel *model.Channel, modelName s
 		if provider, ok := generation.Get(channel.GetSetting().TaskPluginKey); ok && provider.Meta.RelaysModel(lookupModel) {
 			return nil
 		}
-		return types.NewError(errors.New(noAvailableChannelMessage(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup), modelName)), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+		return types.NewError(errors.New(noAvailableChannelMessage(c, common.GetContextKeyString(c, constant.ContextKeyUsingGroup), modelName, i18n.MsgDistributorNoAvailableChannel)), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 	return nil
 }

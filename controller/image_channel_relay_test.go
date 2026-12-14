@@ -22,6 +22,7 @@ import (
 	jsplugin "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -30,6 +31,12 @@ import (
 )
 
 func TestImageChannelsPreserveRoutingAndBilling(t *testing.T) {
+	// Keep synthetic image traffic out of the process-wide model square statistics.
+	enabled := perf_metrics_setting.GetSetting().Enabled
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": fmt.Sprint(enabled)}))
+	})
 	require.NoError(t, i18n.Init())
 	service.InitHttpClient()
 	for _, tc := range []struct {

@@ -1387,6 +1387,23 @@ func TestSeedream55MappedSubmissions(t *testing.T) {
 			adaptor.Init(info)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, doubaoImageRoute, nil)
+			if route == "openai_responses" {
+				// The first channel mapped this alias to 5.0. The retry must
+				// validate the original input against the new channel's 5.5.
+				pinned := jsplugin.PinnedEndpoint{Plugin: plugin, Protocol: route, Model: "alias"}
+				c.Set(jsplugin.ContextKeyPinnedEndpoint, pinned)
+				original := jsplugin.ProtocolRequestContext{
+					RouteRequestContext: jsplugin.RouteRequestContext{Body: ctx["body"]},
+					Model:               "alias", Protocol: route, UpstreamModel: "doubao-seedream-5-0-lite-260128",
+				}
+				c.Set(jsplugin.ContextKeyProtocolRequest, original)
+				req["n"] = 2
+				invalid := adaptor.ValidateRequestAndSetAction(c, info)
+				require.NotNil(t, invalid)
+				assert.Equal(t, http.StatusBadRequest, invalid.StatusCode)
+				delete(req, "n")
+				assert.Equal(t, original.UpstreamModel, c.MustGet(jsplugin.ContextKeyProtocolRequest).(jsplugin.ProtocolRequestContext).UpstreamModel)
+			}
 			c.Set("task_request", intent["requestBody"])
 			require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
 			reader, err := adaptor.BuildRequestBody(c, info)
