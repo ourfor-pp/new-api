@@ -1565,6 +1565,14 @@ func TestSeedream55SingleOutput(t *testing.T) {
 			{"overstated", []any{map[string]any{"b64_json": small, "size": "3840x2160"}}, "1152x864", "images_small"},
 			{"understated split", []any{map[string]any{"b64_json": large}, map[string]any{"url": url, "size": "1152x864"}}, "3840x2160", "images_large"},
 			{"no label", []any{map[string]any{"b64_json": encode(2048, 2048)}}, "2048x2048", "images_medium"},
+			{"short PNG with URL", []any{map[string]any{"url": url, "b64_json": seedreamPNG[:16], "size": "3840x2160"}}, "", ""},
+			{"truncated PNG with URL", []any{map[string]any{"url": url, "b64_json": seedreamPNG[:64], "size": "3840x2160"}}, "", ""},
+			{"truncated JPEG with URL", []any{map[string]any{"url": url, "b64_json": encodedJPEG[:64], "size": "3840x2160"}}, "", ""},
+			{"non-string with URL", []any{map[string]any{"url": url, "b64_json": 42, "size": "3840x2160"}}, "", ""},
+			{"text with URL", []any{map[string]any{"url": url, "b64_json": "QUFB", "size": "3840x2160"}}, "", ""},
+			{"empty alternative", []any{map[string]any{"url": url, "b64_json": "", "size": "3840x2160"}}, "3840x2160", "images_large"},
+			{"null alternative", []any{map[string]any{"url": url, "b64_json": nil, "size": "3840x2160"}}, "3840x2160", "images_large"},
+			{"independent URL", []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": "QUFB", "size": "1152x864"}}, "3840x2160", "images_large"},
 			{"broken first", []any{bad, map[string]any{"url": url}}, "", ""},
 			{"broken last", []any{map[string]any{"url": url, "size": "1152x864"}, bad}, "1152x864", "images_small"},
 		} {
@@ -1583,6 +1591,7 @@ func TestSeedream55SingleOutput(t *testing.T) {
 				usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, taskData)
 				require.NoError(t, err)
 				if tc.tier == "" {
+					assert.Equal(t, map[string]any{"url": url}, item)
 					assert.Empty(t, usage)
 					return
 				}
@@ -1606,7 +1615,6 @@ func TestSeedream55SingleOutput(t *testing.T) {
 		{"object", map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"url": url}},
 		{"split", []any{map[string]any{"url": url}, map[string]any{"b64_json": seedreamPNG, "size": "3840x2160"}, map[string]any{"revised_prompt": "test"}}, map[string]any{"url": url, "b64_json": seedreamPNG}},
 		{"same dimensions", []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": seedreamPNG, "size": "3840 X 2160"}}, map[string]any{"url": url, "b64_json": seedreamPNG}},
-		{"invalid alternative", map[string]any{"url": url, "b64_json": 42, "size": "3840x2160"}, map[string]any{"url": url}},
 		{"jpeg", map[string]any{"b64_json": encodedJPEG, "size": "3840x2160"}, map[string]any{"b64_json": encodedJPEG}},
 		{"empty host", map[string]any{"url": "https://:"}, nil},
 		{"invalid port", map[string]any{"url": "https://cdn.example:65536/a.png"}, nil},

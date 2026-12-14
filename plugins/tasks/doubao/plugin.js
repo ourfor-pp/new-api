@@ -340,7 +340,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.3",
+  version: "1.5.4",
   channelConfig: {
     type: "object",
     properties: {
@@ -735,6 +735,13 @@ function deliveredImages(body) {
   return imageEntries(body).filter((item) => trimmed(item.url) || trimmed(item.b64_json));
 }
 
+// A damaged inline payload makes its own entry's size ambiguous. An
+// independent URL entry keeps its dimensions. Null or blank means URL-only.
+function discardSeedream55Inline(image) {
+  if (image.b64_json != null && (typeof image.b64_json !== "string" || image.b64_json.trim() !== "")) delete image.size;
+  delete image.b64_json;
+}
+
 // One 5.5 image may arrive as an object or as separate URL and Base64
 // entries. Keep ambiguous multi-output responses out of tier settlement.
 function seedream55Images(body, validateInline = false) {
@@ -751,7 +758,7 @@ function seedream55Images(body, validateInline = false) {
     // Check PNG signature + IHDR or JPEG SOI + marker without decoding the entire file.
     const hasImageHeader = base64.startsWith("iVBORw0KGgoAAAANSUhEUg") || base64.startsWith("/9j/");
     if (hasImageHeader && base64.length >= 32 && base64.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(base64)) image.b64_json = base64;
-    else delete image.b64_json;
+    else discardSeedream55Inline(image);
     if (image.url || image.b64_json) entries.push(image);
   }
   const url = entries.find((item) => item.url && !item.b64_json);
@@ -763,8 +770,7 @@ function seedream55Images(body, validateInline = false) {
     if (!size) {
       if (url) return [url];
       if (!base64.url) throw new Error("Seedream 5.5 returned an invalid or incomplete image");
-      delete base64.b64_json;
-      delete base64.size;
+      discardSeedream55Inline(base64);
       return [base64];
     }
     for (const entry of entries) {
