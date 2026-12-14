@@ -25,7 +25,18 @@ const DEFAULT_VIDEO_PROFILE = { resolutions: SEEDANCE_RESOLUTIONS, maxDuration: 
 // outputFormat/tools/fastPromptMode mirror the per-model support lists in the API
 // reference and were confirmed by live 400s; background marks the models whose
 // documented transparency combination rules are enforced locally.
+const SEEDREAM_55 = {
+  presets: ["1K", "1.5K", "2K"],
+  minPixels: 921600,
+  maxPixels: 8294400,
+  maxReferenceImages: 10,
+  outputFormat: true,
+  sequential: false,
+  layers: false,
+  tools: false,
+};
 const IMAGE_MODELS = {
+  "doubao-seedream-5-5-261028": SEEDREAM_55,
   "doubao-seedream-5-0-pro-260628": {
     presets: ["1K", "1.5K", "2K"],
     minPixels: 921600,
@@ -190,6 +201,15 @@ function hasLowerImageTier(profile) {
 // lists the lower tier and layer decomposition only for models that offer them.
 // Remaining fields keep their released keys.
 function seedreamUsageSchema(profile) {
+  if (profile === SEEDREAM_55) {
+    const output = { type: "number", unit: "count", unitLabel: IMAGE_UNIT_LABEL };
+    return {
+      input_images: IMAGE_USAGE_SCHEMA.input_images,
+      images_small: { ...output, description: { en: "Image generation unit price (≤2.61 MP)", zh: "图片生成单价（≤261万像素）" } },
+      images_medium: { ...output, description: { en: "Image generation unit price (>2.61 to 4.63 MP)", zh: "图片生成单价（261万至463万像素）" } },
+      images_large: { ...output, description: { en: "Image generation unit price (>4.63 to 8.30 MP)", zh: "图片生成单价（463万至830万像素）" } },
+    };
+  }
   const schema = {};
   if (hasLowerImageTier(profile)) {
     schema.images_up_to_1_5k = IMAGE_USAGE_SCHEMA.images_up_to_1_5k;
@@ -208,7 +228,24 @@ function seedreamUsageFacts(lower, higher, inputImages, layered) {
   return { images_up_to_1_5k: lower, images_above_1_5k: higher, input_images: inputImages, layer_decomposition: layered };
 }
 
+// Completion must reset the reserved tier when the actual size changes.
+function seedream55Output(pixels) {
+  return {
+    images_small: pixels <= IMAGE_TIER_MAX_PIXELS ? 1 : 0,
+    images_medium: pixels > IMAGE_TIER_MAX_PIXELS && pixels <= 4630000 ? 1 : 0,
+    images_large: pixels > 4630000 ? 1 : 0,
+  };
+}
+
 function seedreamUsageExamples(profile) {
+  if (profile === SEEDREAM_55) {
+    return [
+      { label: "1K · 1 张", facts: { input_images: 0, ...seedream55Output(1024 * 1024) } },
+      { label: "1.5K · 2 张参考图", facts: { input_images: 2, ...seedream55Output(1536 * 1536) } },
+      { label: "2K · 1 张", facts: { input_images: 0, ...seedream55Output(2048 * 2048) } },
+      { label: "3840×2160 · 1 张参考图", facts: { input_images: 1, ...seedream55Output(3840 * 2160) } },
+    ];
+  }
   const examples = [{ label: "2K · 1 张", facts: seedreamUsageFacts(0, 1, 0, false) }];
   if (hasLowerImageTier(profile)) examples.push({ label: "1K · 1 张 · 2 张参考图", facts: seedreamUsageFacts(1, 0, 2, false) });
   else examples.push({ label: "2K · 1 张 · 2 张参考图", facts: seedreamUsageFacts(0, 1, 2, false) });
@@ -303,7 +340,18 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.4.0",
+  version: "1.5.0",
+  channelConfig: {
+    type: "object",
+    properties: {
+      seedream55_small_only: {
+        type: "boolean",
+        default: false,
+        title: { en: "Limit Seedream 5.5 output to the first tier", zh: "限制 Seedream 5.5 输出为第一档" },
+        description: { en: "Scale down outputs above 2.61 MP and use 1.5K for automatic sizing", zh: "等比缩小超过 261 万像素的输出，自动尺寸使用 1.5K" },
+      },
+    },
+  },
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -487,6 +535,43 @@ function imageSizePixels(value) {
   return { width: width, height: height, pixels: width * height };
 }
 
+// Preserve aspect ratios for legacy 1K presets below the minimum area.
+const SMALL_CLIENT_PRESETS = {
+  "1024x768": "1152x864", "768x1024": "864x1152",
+  "1152x768": "1248x832", "768x1152": "832x1248",
+  "1024x576": "1280x720", "576x1024": "720x1280",
+  "1344x576": "1568x672",
+};
+
+function seedream55Size(value, smallOnly) {
+  if (value === undefined || (typeof value === "string" && trimmed(value).toLowerCase() === "auto"))
+    return imageSize(smallOnly ? "1.5K" : undefined, SEEDREAM_55, false);
+  const dims = typeof value === "string" ? imageSizePixels(value) : null;
+  if (dims && dims.pixels < SEEDREAM_55.minPixels && dims.width <= 16 * dims.height && dims.height <= 16 * dims.width) {
+    const preset = SMALL_CLIENT_PRESETS[dims.width + "x" + dims.height];
+    if (preset) return imageSize(preset, SEEDREAM_55, false);
+
+    // Use the smallest multiple of the reduced aspect ratio that meets
+    // the minimum. For near-coprime dimensions the next exact size can
+    // exceed 1K, so round each scaled side up to the nearest pixel instead.
+    let a = dims.width, b = dims.height;
+    while (b) [a, b] = [b, a % b];
+    const w = dims.width / a, h = dims.height / a;
+    const scale = Math.sqrt(SEEDREAM_55.minPixels / (w * h));
+    const multiple = Math.ceil(scale);
+    if (w * h * multiple * multiple <= IMAGE_PRESET_PIXELS["1K"])
+      return imageSize(w * multiple + "x" + h * multiple, SEEDREAM_55, false);
+    return imageSize(Math.ceil(w * scale) + "x" + Math.ceil(h * scale), SEEDREAM_55, false);
+  }
+  const size = imageSize(value, SEEDREAM_55, false);
+  if (!smallOnly || size.pixels <= IMAGE_TIER_MAX_PIXELS) return size;
+  if (!dims) return imageSize("1.5K", SEEDREAM_55, false);
+  const scale = Math.sqrt(IMAGE_PRESET_PIXELS["1.5K"] / dims.pixels);
+  const width = Math.round(dims.width * scale);
+  const height = Math.round(dims.height * scale);
+  return imageSize(Math.min(width, 16 * height) + "x" + Math.min(height, 16 * width), SEEDREAM_55, false);
+}
+
 // Validates the request `size` against the documented per-model presets and
 // pixel ranges, normalizes accepted spellings (`2k` -> `2K`, `2048*2048` ->
 // `2048x2048`) and returns the pixel area used for the submit-time tier
@@ -511,7 +596,7 @@ function imageSize(size, profile, layered) {
   if (!dims) throw new Error("size must be a resolution preset or width x height pixels");
   const ratio = dims.width / dims.height;
   if (dims.pixels < profile.minPixels || dims.pixels > profile.maxPixels || ratio < 1 / 16 || ratio > 16)
-    throw new Error("size is outside the model's pixel and aspect-ratio limits");
+    throw new Error("size is outside the model's pixel and aspect-ratio limits (" + profile.minPixels + "–" + profile.maxPixels + " pixels, 1:16–16:1)");
   return { size: dims.width + "x" + dims.height, pixels: dims.pixels };
 }
 
@@ -533,6 +618,19 @@ function convertImage(ctx) {
     body[key] = req[key];
   }
   body.model = model;
+  if (profile === SEEDREAM_55) {
+    delete body.seedream55_small_only;
+    if (req.stream === true) throw new Error("stream is not supported by Seedream 5.5");
+    if (req.n !== undefined && req.n !== 1) throw new Error("n must be 1");
+    if (req.mask !== undefined) throw new Error("mask is not supported");
+    if (req.sequential_image_generation !== undefined || req.sequential_image_generation_options !== undefined)
+      throw new Error("sequential_image_generation is not supported by Seedream 5.5");
+    if (req.layer_decomposition_options !== undefined) throw new Error("layer decomposition is not supported by Seedream 5.5");
+    delete body.n;
+    delete body.quality;
+    if (body.background === "auto") delete body.background;
+    if (body.background === "transparent") body.output_format = "png";
+  }
   // Seedream 5.0 lite, 4.5 and 4.0 stream each image as it is generated; Ark
   // answers for the other models.
   if (req.stream !== undefined && typeof req.stream !== "boolean") throw new Error("stream must be a boolean");
@@ -564,9 +662,7 @@ function convertImage(ctx) {
     if (body.output_format !== "png" && body.output_format !== "jpeg") throw new Error("output_format must be png or jpeg");
     if (!profile.outputFormat) throw new Error("output_format is not supported by this model");
   }
-  // The API reference lists `background` for 5.0 pro and flash only, but a live
-  // probe showed lite accepting and ignoring it, so other models forward the
-  // value and only pro and flash's documented combination rules are enforced locally.
+  // Only 5.0 pro and flash require a single input for transparency.
   if (body.background !== undefined) {
     if (body.background !== "opaque" && body.background !== "transparent") throw new Error("background must be opaque or transparent");
     if (profile.background && body.background === "transparent" && images.length !== 1)
@@ -593,6 +689,18 @@ function convertImage(ctx) {
     if (!Number.isInteger(options.max_images) || options.max_images < 1 || options.max_images > 15)
       throw new Error("max_images must be an integer between 1 and 15");
     maxImages = options.max_images;
+  }
+  if (profile === SEEDREAM_55) {
+    const smallOnly = (ctx.config || {}).seedream55_small_only;
+    if (smallOnly !== undefined && typeof smallOnly !== "boolean") throw new Error("invalid Seedream 5.5 channel size limit");
+    const size = seedream55Size(body.size, smallOnly === true);
+    if (size.size === undefined) delete body.size;
+    else body.size = size.size;
+    return {
+      body: body,
+      action: images.length ? "image_to_image" : "text_to_image",
+      facts: { input_images: images.length, ...seedream55Output(size.pixels) },
+    };
   }
   const size = imageSize(body.size, profile, layered);
   if (size.size !== undefined) body.size = size.size;
@@ -625,6 +733,38 @@ function deliveredImages(body) {
   return imageEntries(body).filter((item) => trimmed(item.url) || trimmed(item.b64_json));
 }
 
+// One 5.5 image may arrive as an object or as separate URL and Base64
+// entries. Keep ambiguous multi-output responses out of tier settlement.
+function seedream55Images(body) {
+  const data = body && body.data;
+  const entries = [];
+  for (const item of imageEntries({ data: Array.isArray(data) ? data : [data] })) {
+    const url = typeof item.url === "string" ? item.url.trim() : "";
+    const base64 = typeof item.b64_json === "string" ? item.b64_json.trim() : "";
+    const image = { ...item };
+    const address = /^https?:\/\/([a-z0-9.-]+)(?::(\d{1,5}))?(?:[/?#][^\s\\]*)?$/i.exec(url);
+    if (address && address[1].length <= 253 && address[1].split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) &&
+        (!address[2] || (Number(address[2]) > 0 && Number(address[2]) <= 65535))) image.url = url;
+    else delete image.url;
+    // Check PNG signature + IHDR or JPEG SOI + marker without decoding the entire file.
+    const hasImageHeader = base64.startsWith("iVBORw0KGgoAAAANSUhEUg") || base64.startsWith("/9j/");
+    if (hasImageHeader && base64.length >= 32 && base64.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(base64)) image.b64_json = base64;
+    else delete image.b64_json;
+    if (image.url || image.b64_json) entries.push(image);
+  }
+  if (entries.length !== 2) return entries;
+  const url = entries.find((item) => item.url && !item.b64_json);
+  const base64 = entries.find((item) => item.b64_json && !item.url);
+  if (!url || !base64) return entries;
+  const image = { ...base64, ...url, size: url.size || base64.size };
+  if (url.size && base64.size) {
+    const a = imageSizePixels(url.size);
+    const b = imageSizePixels(base64.size);
+    if (!a || !b || a.width !== b.width || a.height !== b.height) delete image.size;
+  }
+  return [image];
+}
+
 // Delivered image payloads of a synchronous result. Payloads are counted,
 // never entries: failed group members carry only `error`. A
 // usage.generated_images count that is fractional, negative, oversized or
@@ -646,6 +786,16 @@ function imagePayloads(body) {
 // the estimated reference count only when it is a bounded integer.
 function imageUsage(body, profile) {
   const usage = body.usage || {};
+  if (profile === SEEDREAM_55) {
+    const payloads = seedream55Images(body);
+    if (payloads.length !== 1 || (usage.generated_images !== undefined && usage.generated_images !== 1)) return {};
+    const dims = imageSizePixels(payloads[0].size);
+    const measured = dims && dims.pixels >= profile.minPixels && dims.pixels <= profile.maxPixels &&
+      dims.width <= dims.height * 16 && dims.height <= dims.width * 16 ? seedream55Output(dims.pixels) : {};
+    if (Number.isInteger(usage.input_images) && usage.input_images >= 0 && usage.input_images <= profile.maxReferenceImages)
+      measured.input_images = usage.input_images;
+    return measured;
+  }
   const payloads = imagePayloads(body);
   const facts = {};
   if (hasLowerImageTier(profile)) {
@@ -788,6 +938,12 @@ export const native = {
     const model = trimmed(body.model);
     if (!model) throw new Error("model is required");
     const requestBody = Object.assign({}, body, { model: model });
+    // Native decoding precedes channel selection. An alias has no profile
+    // until buildSubmitRequest validates the mapped model before reservation.
+    if (!imageTask({ model: model })) {
+      const hasImages = Array.isArray(body.image) ? body.image.length > 0 : body.image !== undefined;
+      return { kind: "submit", model: model, action: hasImages ? "image_to_image" : "text_to_image", requestBody: requestBody };
+    }
     const converted = convertImage({ model: model, requestBody: requestBody });
     return { kind: "submit", model: model, action: converted.action, requestBody: requestBody };
   },
@@ -810,6 +966,7 @@ export function buildSubmitRequest(ctx) {
       body: converted.body,
       action: converted.action,
       rewriteModel: converted.body.model,
+      noRetryAfterAccept: imageProfile(ctx) === SEEDREAM_55,
       responseType: streaming ? "sse" : "json",
     };
   }
@@ -885,7 +1042,9 @@ export function parseSubmitResponse(ctx, resp) {
   if (imageTask(ctx)) {
     const body = resp.body;
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("invalid image generation response");
-    const payloads = deliveredImages(body);
+    const is55 = imageProfile(ctx) === SEEDREAM_55;
+    const payloads = is55 ? seedream55Images(body) : deliveredImages(body);
+    if (is55 && payloads.length > 1) throw new Error("Seedream 5.5 returned multiple images for a single request");
     // The synchronous API has no vendor task; keep the host-issued public id.
     const taskId = trimmed(ctx.publicTaskId);
     if (!payloads.length) {
@@ -902,7 +1061,10 @@ export function parseSubmitResponse(ctx, resp) {
     }
     if (!taskId) throw new Error("missing gateway task id");
     const url = payloads.find((item) => trimmed(item.url));
-    return { taskId: taskId, taskData: body, immediate: { status: "SUCCESS", progress: "100%", url: url ? trimmed(url.url) : "" } };
+    if (is55 && (ctx.requestBody || {}).response_format === "url" && !url)
+      throw new Error("Seedream 5.5 returned no image URL for the requested format");
+    const taskData = is55 ? { ...body, data: payloads } : body;
+    return { taskId: taskId, taskData: taskData, immediate: { status: "SUCCESS", progress: "100%", url: url ? trimmed(url.url) : "" } };
   }
   if (!resp.body || !resp.body.id) throw new Error("task_id is empty");
   return { taskId: resp.body.id, taskData: resp.body };
@@ -914,6 +1076,7 @@ export function extractUsage(ctx) {
     // Legacy per-call pricing multiplies the price by every ratio returned
     // here, so the reservation ratio is the total requested output count
     // alone; task expressions read the tiered facts and the reference count.
+    if (ctx.usagePurpose === "billing_ratios" && imageProfile(ctx) === SEEDREAM_55) return { image_count: 1 };
     if (ctx.usagePurpose === "billing_ratios") return { image_count: facts.images_up_to_1_5k + facts.images_above_1_5k };
     return facts;
   }
@@ -950,6 +1113,7 @@ export function extractUsageOnSubmit(ctx, body) {
   // the delivered output count alone. Task expressions settle the tiered
   // facts through extractUsageOnComplete instead.
   if (!imageTask(ctx)) return null;
+  if (imageProfile(ctx) === SEEDREAM_55) return seedream55Images(body).length === 1 ? { image_count: 1 } : {};
   const count = imagePayloads(body || {}).length;
   return count ? { image_count: count } : {};
 }
@@ -1037,6 +1201,41 @@ export function extractUsageOnComplete(task, taskResult, body) {
   return facts;
 }
 
+// Explicit indexes define numeric order. Otherwise only the host knows how
+// text and file parts were interleaved; older hosts can order one group.
+function seedream55References(body, uploads) {
+  const fields = body.fields || {};
+  const names = Object.keys(fields).filter((name) => /^image(\[\d*\])?$/.test(name));
+  const files = body.files || [];
+  const references = [];
+  for (const field of names) {
+    for (const value of fields[field]) references.push({ field, value });
+  }
+  files.forEach((file, i) => references.push({ field: file.field, value: uploads[i] }));
+  if (references.length > SEEDREAM_55.maxReferenceImages) throw new Error("at most 10 reference images are supported");
+  if (references.some((entry) => /^image\[\d+\]$/.test(entry.field))) {
+    const indexes = [];
+    for (const entry of references) {
+      const match = /^image\[(\d+)\]$/.exec(entry.field);
+      if (!match) throw new Error("use either indexed or unindexed image fields");
+      entry.index = Number(match[1]);
+      if (!Number.isSafeInteger(entry.index) || indexes.includes(entry.index)) throw new Error("image indexes must be unique safe integers");
+      indexes.push(entry.index);
+    }
+    references.sort((a, b) => a.index - b.index);
+  } else if (names.length + (files.length ? 1 : 0) > 1 || files.some((file) => file.field !== files[0].field)) {
+    if (!Array.isArray(body.partOrder)) throw new Error("use image[0], image[1], ... for mixed references on this gateway");
+    const ordered = [];
+    for (const part of body.partOrder) {
+      if (part.ref !== undefined) ordered.push(uploads.find((file) => file.__fileRef === part.ref));
+      else if (names.includes(part.field)) ordered.push(fields[part.field][part.index]);
+    }
+    if (ordered.length !== references.length || ordered.includes(undefined)) throw new Error("invalid image part order");
+    return ordered;
+  }
+  return references.map((entry) => entry.value);
+}
+
 export const protocols = {
   openai_responses: {
     decodeRequest: function (ctx) {
@@ -1052,13 +1251,17 @@ export const protocols = {
         const prompt = input.prompt || trimmed(req.prompt);
         const listed = Array.isArray(req.image) ? req.image : req.image === undefined ? [] : [req.image];
         const images = [];
+        const is55 = imageProfile({ upstreamModel: ctx.upstreamModel, model: model }) === SEEDREAM_55;
+        if (is55 && req.n !== undefined && req.n !== 1) throw new Error("n must be 1");
+        if (is55 && req.mask !== undefined) throw new Error("mask is not supported");
         for (const image of listed.concat(req.images || [], input.images)) {
-          if (trimmed(image) && !images.includes(trimmed(image))) images.push(trimmed(image));
+          if (trimmed(image) && (is55 || !images.includes(trimmed(image)))) images.push(trimmed(image));
         }
         if (!prompt && !images.length) throw new Error("input is required");
         // Responses serves the images at artifact addresses, which need URLs.
         if (req.response_format !== undefined && req.response_format !== "url") throw new Error("response_format must be url");
         const requestBody = { model: model };
+        if (is55) requestBody.response_format = "url";
         if (prompt) requestBody.prompt = prompt;
         if (images.length) requestBody.image = images;
         for (const key of IMAGE_REQUEST_KEYS) {
@@ -1134,6 +1337,7 @@ export const protocols = {
     decodeRequest: function (ctx) {
       const model = trimmed(ctx.model);
       if (!model) throw new Error("model is required");
+      const is55 = imageProfile(ctx) === SEEDREAM_55;
       let req = {};
       const uploads = [];
       if (ctx.body && ctx.body.kind === "json") {
@@ -1142,6 +1346,7 @@ export const protocols = {
       } else if (ctx.body && ctx.body.kind === "multipart") {
         const fields = ctx.body.fields || {};
         for (const name of Object.keys(fields)) {
+          if (is55 && /^image(\[\d*\])?$/.test(name)) continue;
           if (fields[name].length > 1) throw new Error(name + " must be provided once");
           req[name] = fields[name][0];
         }
@@ -1177,24 +1382,52 @@ export const protocols = {
         throw new Error("stream is not supported; the complete image response is returned once all images are generated");
       if (req.response_format !== undefined && req.response_format !== "url" && req.response_format !== "b64_json")
         throw new Error("response_format must be url or b64_json");
+      if (is55 && req.n !== undefined && req.n !== 1) throw new Error("n must be 1");
+      if (is55 && req.quality !== undefined && !["auto", "low", "medium", "high"].includes(req.quality))
+        throw new Error("quality must be auto, low, medium or high");
       // Seedream has no per-request image count; multiple images come from group generation.
       if (req.n !== undefined && req.n !== null && req.n !== 1) throw new Error("n must be 1; use sequential_image_generation for multiple images");
       if (req.mask !== undefined) throw new Error("mask is not supported");
       const requestBody = { model: model };
       for (const key of IMAGE_REQUEST_KEYS.concat(["prompt", "image", "background", "tools"])) {
-        // The host inlines b64_json from the upstream URLs; Ark always answers with URLs.
-        if (key !== "response_format" && Object.prototype.hasOwnProperty.call(req, key)) requestBody[key] = req[key];
+        // Ask 5.5 for Base64 directly so this path needs no signed URL download.
+        if ((is55 || key !== "response_format") && Object.prototype.hasOwnProperty.call(req, key)) requestBody[key] = req[key];
       }
-      if (uploads.length) requestBody.image = [].concat(requestBody.image === undefined ? [] : requestBody.image, uploads);
-      const converted = convertImage({ model: model, requestBody: requestBody });
+      if (is55 && ctx.body.kind === "multipart") {
+        const refs = seedream55References(ctx.body, uploads);
+        if (refs.length) requestBody.image = refs;
+      } else if (uploads.length) requestBody.image = [].concat(requestBody.image === undefined ? [] : requestBody.image, uploads);
+      if (is55 && requestBody.image !== undefined) {
+        const images = [].concat(requestBody.image);
+        if (images.length > SEEDREAM_55.maxReferenceImages) throw new Error("at most 10 reference images are supported");
+        requestBody.image = images.map((image) => {
+          if (typeof image !== "string") {
+            if (uploads.includes(image)) return image;
+            throw new Error("image must be a URL or Base64 string");
+          }
+          const value = trimmed(image);
+          if (/^https?:\/\/|^data:/i.test(value)) return value;
+          const mime = value.startsWith("iVBORw0KGgo") ? "png" : value.startsWith("/9j/") ? "jpeg" : value.startsWith("UklGR") ? "webp" : "";
+          if (!mime) throw new Error("image must be a URL or Base64 encoded PNG, JPEG or WebP");
+          return "data:image/" + mime + ";base64," + value;
+        });
+      }
+      const converted = convertImage({ model: model, upstreamModel: ctx.upstreamModel, requestBody: requestBody });
       if (ctx.operation === "edit" && converted.action !== "image_to_image") throw new Error("image is required");
       return { kind: "submit", model: model, action: converted.action, requestBody: requestBody };
     },
     render: function (ctx, task) {
+      const data = artifactData(task);
+      const is55 = imageProfile(ctx) === SEEDREAM_55;
+      const images = is55 ? seedream55Images(data) : imageURLEntries(data);
+      if (is55 && images.length !== 1) throw new Error("expected one Seedream 5.5 image");
       return {
         created: task.created_at,
-        data: imageURLEntries(artifactData(task)).map(function (item) {
-          return { url: trimmed(item.url) };
+        data: images.map((item) => {
+          const result = {};
+          if (trimmed(item.url)) result.url = trimmed(item.url);
+          if (is55 && trimmed(item.b64_json)) result.b64_json = item.b64_json;
+          return result;
         }),
       };
     },

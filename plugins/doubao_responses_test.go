@@ -2,7 +2,10 @@ package plugins_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"io"
 	"maps"
 	"net/http"
@@ -10,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -1223,4 +1227,308 @@ func TestDoubaoNativeOfficialBodies(t *testing.T) {
 			map[string]any{"body": map[string]any{"error": map[string]any{"code": "AuthenticationError", "message": "the API key is invalid"}}})
 		require.ErrorContains(t, err, "AuthenticationError: the API key is invalid")
 	})
+}
+
+func TestDoubaoSeedream55(t *testing.T) {
+	registry, plugin := newDoubaoPlugin(t)
+	const target = "doubao-seedream-5-5-261028"
+	const alias = "sxh-image"
+	const ref = "https://example.org/ref.jpg"
+	schema, examples := plugin.Meta.UsageForModel(target)
+	assert.ElementsMatch(t, []string{"input_images", "images_small", "images_medium", "images_large"}, keysOf(schema))
+	assert.NotEmpty(t, examples)
+	for _, path := range []string{"/v1/images/generations", "/v1/images/edits"} {
+		_, found := registry.Generation().LookupEndpoint(http.MethodPost, path, target)
+		require.True(t, found)
+	}
+	config, err := plugin.ValidateChannelConfig([]byte(`{"seedream55_small_only":true}`))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"seedream55_small_only":false}`, string(plugin.ChannelConfigFor(nil)))
+	var capped map[string]any
+	require.NoError(t, common.Unmarshal(plugin.ChannelConfigFor(config), &capped))
+	decode := func(request map[string]any) (any, error) {
+		return plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+			"operation": "generate", "model": alias, "upstreamModel": target, "body": map[string]any{"kind": "json", "value": request},
+		})
+	}
+	for _, tc := range []struct {
+		size, sent, tier string
+		limit            bool
+	}{
+		{"auto", "", "medium", false}, {"1K", "1K", "small", false}, {"2K", "2K", "medium", false},
+		{"1024x768", "1152x864", "small", false}, {"1280x720", "1280x720", "small", true},
+		{"768x768", "960x960", "small", false}, {"896x896", "960x960", "small", true},
+		{"1024x832", "1072x871", "small", false}, {"832×1024", "871x1072", "small", true},
+		{"959x960", "960x961", "small", true}, {"16x1", "3840x240", "small", false},
+		{"1x16", "240x3840", "small", true}, {"960x960", "960x960", "small", false},
+		{"2610x1000", "2610x1000", "small", true}, {"2611x1000", "2611x1000", "medium", false},
+		{"4630x1000", "4630x1000", "medium", false}, {"4631x1000", "4631x1000", "large", false},
+		{"3840x2160", "3840x2160", "large", false}, {"3840x2160", "2048x1152", "small", true},
+		{"auto", "1.5K", "small", true}, {"2K", "1.5K", "small", true}, {"2048x2048", "1536x1536", "small", true},
+	} {
+		t.Run(fmt.Sprintf("%s/cap=%t", tc.size, tc.limit), func(t *testing.T) {
+			value, err := decode(map[string]any{"prompt": "cup", "size": tc.size, "quality": "high", "background": "transparent", "output_format": "jpeg", "image": []string{ref, ref}, "n": 1, "seedream55_small_only": !tc.limit})
+			require.NoError(t, err)
+			resolved := alibabaObject(t, value)
+			assert.Equal(t, alias, resolved["model"])
+			driver := map[string]any{"model": alias, "upstreamModel": target, "baseUrl": doubaoBaseURL, "requestBody": resolved["requestBody"], "usagePurpose": "facts"}
+			if tc.limit {
+				driver["config"] = capped
+			}
+			value, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", driver)
+			require.NoError(t, err)
+			body := alibabaObject(t, value)["body"].(map[string]any)
+			assert.Equal(t, target, body["model"])
+			assert.Equal(t, "png", body["output_format"])
+			assert.Equal(t, "transparent", body["background"])
+			assert.NotContains(t, body, "quality")
+			assert.NotContains(t, body, "seedream55_small_only")
+			if tc.sent == "" {
+				assert.NotContains(t, body, "size")
+			} else {
+				assert.Equal(t, tc.sent, body["size"])
+			}
+			value, err = plugin.Engine.Call(t.Context(), "extractUsage", driver)
+			require.NoError(t, err)
+			facts := alibabaObject(t, value)
+			want := map[string]any{"input_images": 2.0, "images_small": 0.0, "images_medium": 0.0, "images_large": 0.0}
+			want["images_"+tc.tier] = 1.0
+			assert.Equal(t, want, facts)
+			price := map[string]float64{"small": 0.13, "medium": 0.23, "large": 0.52}[tc.tier]
+			for _, rate := range []float64{0, 0.05} {
+				expr := fmt.Sprintf(`tier("base", u("input_images") * %g + u("images_small") * 0.13 + u("images_medium") * 0.23 + u("images_large") * 0.52)`, rate)
+				cost, _, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: facts})
+				require.NoError(t, err)
+				assert.InDelta(t, price+2*rate, cost, 1e-9)
+			}
+		})
+	}
+	t.Run("reference order and limit", func(t *testing.T) {
+		refs := slices.Repeat([]string{ref, "iVBORw0KGgo="}, 5)
+		v, err := decode(map[string]any{"prompt": "cup", "image": refs})
+		require.NoError(t, err)
+		assert.Equal(t, slices.Repeat([]any{ref, "data:image/png;base64,iVBORw0KGgo="}, 5), alibabaObject(t, v)["requestBody"].(map[string]any)["image"])
+		_, err = decode(map[string]any{"prompt": "cup", "image": append(refs, ref)})
+		require.ErrorContains(t, err, "at most 10")
+	})
+	for key, val := range map[string]any{"n": 2, "mask": ref, "stream": true, "sequential_image_generation": "auto", "layer_decomposition": true, "quality": "ultra"} {
+		_, err := decode(map[string]any{"prompt": "cup", key: val})
+		require.ErrorContains(t, err, key)
+	}
+	for _, size := range []string{"0x512", "17x1", "1x17", "3841x2160", "16001x1000", "4001x249", "4K"} {
+		_, err := decode(map[string]any{"prompt": "cup", "size": size})
+		require.ErrorContains(t, err, "size")
+	}
+	t.Run("settlement replaces all output tiers and retains missing facts", func(t *testing.T) {
+		for _, tc := range []struct {
+			size          string
+			inputs, count int
+			want          map[string]any
+		}{
+			{"2048x2048", 1, 1, map[string]any{"images_small": 0.0, "images_medium": 1.0, "images_large": 0.0, "input_images": 1.0}},
+			{"3840x2160", 11, 1, map[string]any{"images_small": 0.0, "images_medium": 0.0, "images_large": 1.0}},
+			{"", 2, 1, map[string]any{"input_images": 2.0}}, {"1x1", -1, 1, map[string]any{}}, {"1024x1024", 0, 2, map[string]any{}},
+		} {
+			v, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"model": alias, "upstreamModel": target}, map[string]any{}, map[string]any{
+				"data": []any{map[string]any{"url": ref, "size": tc.size}}, "usage": map[string]any{"input_images": tc.inputs, "generated_images": tc.count},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, alibabaObject(t, v))
+		}
+	})
+}
+
+const seedreamPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+func TestSeedream55MappedSubmissions(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	const target = "doubao-seedream-5-5-261028"
+	for _, route := range []string{"native", "openai_responses"} {
+		t.Run(route, func(t *testing.T) {
+			req := map[string]any{"model": "alias", "prompt": "cup", "size": "auto"}
+			ctx := map[string]any{"body": map[string]any{"kind": "json", "value": req}}
+			var decoded any
+			var err error
+			if route == "native" {
+				req["background"] = "transparent"
+				decoded, err = plugin.Engine.CallPath(t.Context(), "native", []string{"createImage"}, ctx)
+			} else {
+				ctx["upstreamModel"] = target
+				for k, v := range map[string]any{"n": 2, "mask": "https://example.org/mask.png"} {
+					req[k] = v
+					_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{route, "decodeRequest"}, ctx)
+					require.ErrorContains(t, err, k)
+					delete(req, k)
+				}
+				decoded, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{route, "decodeRequest"}, ctx)
+			}
+			require.NoError(t, err)
+			intent := alibabaObject(t, decoded)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: doubaoBaseURL, UpstreamModelName: target}, OriginModelName: "alias", TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "public", Action: intent["action"].(string)}}
+			adaptor := taskplugin.New(plugin)
+			adaptor.Init(info)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, doubaoImageRoute, nil)
+			c.Set("task_request", intent["requestBody"])
+			require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+			reader, err := adaptor.BuildRequestBody(c, info)
+			require.NoError(t, err)
+			var body map[string]any
+			require.NoError(t, common.DecodeJson(reader, &body))
+			assert.Equal(t, target, body["model"])
+			assert.NotContains(t, body, "size")
+			if route == "native" {
+				assert.Equal(t, "png", body["output_format"])
+				assert.Equal(t, "transparent", body["background"])
+			} else {
+				assert.Equal(t, "url", body["response_format"])
+				_, failure := adaptor.ParseResponse(c, &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"` + seedreamPNG + `"}]}`))}, info)
+				require.NotNil(t, failure)
+				assert.Contains(t, failure.Message, "no image URL")
+				assert.True(t, failure.NoRetry)
+			}
+			_, failure := adaptor.ParseResponse(c, &http.Response{StatusCode: 200, Body: io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))}, info)
+			require.NotNil(t, failure)
+			assert.True(t, failure.NoRetry)
+		})
+	}
+}
+
+func TestDoubaoSeedream55ProtocolVariants(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	const target = "doubao-seedream-5-5-261028"
+	const ref = "https://example.org/ref.jpg"
+	ctx := map[string]any{"model": "alias", "upstreamModel": target, "operation": "edit", "body": map[string]any{
+		"kind": "multipart", "fields": map[string][]string{"size": {"auto"}, "prompt": {"cup"}, "quality": {"medium"}, "n": {"1"}, "background": {"auto"}, "output_format": {"jpeg"}, "response_format": {"b64_json"}},
+		"files": []any{map[string]any{"field": "image[]", "ref": "first", "mimeType": "image/png"}, map[string]any{"field": "image[]", "ref": "second", "mimeType": "image/jpeg"}},
+	}}
+	v, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, ctx)
+	require.NoError(t, err)
+	ctx["requestBody"] = alibabaObject(t, v)["requestBody"]
+	ctx["config"] = map[string]any{"seedream55_small_only": true}
+	ctx["baseUrl"] = doubaoBaseURL
+	v, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+	require.NoError(t, err)
+	body := alibabaObject(t, v)["body"].(map[string]any)
+	assert.Equal(t, "b64_json", body["response_format"])
+	assert.Equal(t, "1.5K", body["size"])
+	assert.NotContains(t, body, "background")
+	images := body["image"].([]any)
+	require.Len(t, images, 2)
+	assert.Equal(t, "first", images[0].(map[string]any)["__fileRef"])
+	assert.Equal(t, "second", images[1].(map[string]any)["__fileRef"])
+	payload := []any{map[string]any{"b64_json": seedreamPNG}}
+	v, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "render"}, ctx, map[string]any{"data": map[string]any{"data": payload}})
+	require.NoError(t, err)
+	assert.Equal(t, payload, alibabaObject(t, v)["data"])
+
+	for _, protocol := range []string{"native", "openai_responses"} {
+		req := map[string]any{"model": target, "prompt": "cup", "image": []string{ref, ref}, "size": "2K"}
+		ctx["body"] = map[string]any{"kind": "json", "value": req}
+		if protocol == "native" {
+			v, err = plugin.Engine.CallPath(t.Context(), "native", []string{"createImage"}, ctx)
+		} else {
+			v, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{protocol, "decodeRequest"}, ctx)
+		}
+		require.NoError(t, err)
+		ctx["requestBody"] = alibabaObject(t, v)["requestBody"]
+		v, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+		require.NoError(t, err)
+		body = alibabaObject(t, v)["body"].(map[string]any)
+		assert.Equal(t, "1.5K", body["size"])
+		assert.Equal(t, []any{ref, ref}, body["image"])
+	}
+}
+
+func TestSeedream55MultipartOrder(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	const model = "doubao-seedream-5-5-261028"
+	const url = "https://example.org/second.png"
+	for _, tc := range []struct {
+		name, first, second, text string
+		order                     []any
+		want                      []string
+	}{
+		{"mixed", "image[]", "image[]", "image[]", []any{map[string]any{"ref": "a"}, map[string]any{"field": "image[]", "index": 0}, map[string]any{"ref": "b"}}, []string{"a", url, "b"}},
+		{"indexed", "image[2]", "image[0]", "image[1]", nil, []string{"b", url, "a"}},
+		{"old gateway mixed", "image[]", "image[]", "image[]", nil, nil},
+		{"duplicate index", "image[0]", "image[0]", "image[1]", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{"kind": "multipart", "fields": map[string][]string{"prompt": {"cup"}, tc.text: {url}}, "files": []any{map[string]any{"field": tc.first, "ref": "a"}, map[string]any{"field": tc.second, "ref": "b"}}, "partOrder": tc.order}
+			resolved, err := decodeDoubaoOpenAIImage(t, plugin, "edit", model, body)
+			if tc.want == nil {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			var got []string
+			for _, v := range resolved["requestBody"].(map[string]any)["image"].([]any) {
+				if f, ok := v.(map[string]any); ok {
+					v = f["__fileRef"]
+				}
+				got = append(got, v.(string))
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestSeedream55SingleOutput(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	ctx := map[string]any{"model": "alias", "upstreamModel": "doubao-seedream-5-5-261028", "publicTaskId": "public"}
+	var jpg bytes.Buffer
+	require.NoError(t, jpeg.Encode(&jpg, image.NewGray(image.Rect(0, 0, 1, 1)), nil))
+	encodedJPEG := base64.StdEncoding.EncodeToString(jpg.Bytes())
+	const url = "https://example.org/one.png"
+	t.Run("conflicting dimensions preserve estimate", func(t *testing.T) {
+		body := map[string]any{"data": []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": seedreamPNG, "size": "1152x864"}}}
+		usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, body)
+		require.NoError(t, err)
+		assert.Empty(t, usage)
+	})
+	for _, tc := range []struct {
+		name string
+		data any
+		want map[string]any
+	}{
+		{"object", map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"url": url}},
+		{"split", []any{map[string]any{"url": url}, map[string]any{"b64_json": seedreamPNG, "size": "3840x2160"}, map[string]any{"revised_prompt": "test"}}, map[string]any{"url": url, "b64_json": seedreamPNG}},
+		{"same dimensions", []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": seedreamPNG, "size": "3840 X 2160"}}, map[string]any{"url": url, "b64_json": seedreamPNG}},
+		{"invalid alternative", map[string]any{"url": url, "b64_json": 42, "size": "3840x2160"}, map[string]any{"url": url}},
+		{"jpeg", map[string]any{"b64_json": encodedJPEG, "size": "3840x2160"}, map[string]any{"b64_json": encodedJPEG}},
+		{"empty host", map[string]any{"url": "https://:"}, nil},
+		{"invalid port", map[string]any{"url": "https://cdn.example:65536/a.png"}, nil},
+		{"non-image base64", map[string]any{"b64_json": "null"}, nil},
+		{"encoded text", map[string]any{"b64_json": base64.StdEncoding.EncodeToString([]byte("this is plain text and not a png or jpeg"))}, nil},
+		{"object URL", map[string]any{"url": map[string]any{}}, nil},
+		{"invalid URL", map[string]any{"url": "not an image URL"}, nil},
+		{"numeric base64", map[string]any{"b64_json": 42}, nil},
+		{"malformed base64", map[string]any{"b64_json": "ab==cd=="}, nil},
+		{"two URLs", []any{map[string]any{"url": url}, map[string]any{"url": "https://example.org/two.png"}}, nil},
+		{"two inline images", []any{map[string]any{"b64_json": seedreamPNG}, map[string]any{"b64_json": seedreamPNG}}, nil},
+		{"empty", []any{map[string]any{"revised_prompt": "test"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{"data": tc.data, "usage": map[string]any{"generated_images": 1}}
+			v, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", ctx, map[string]any{"body": body})
+			if tc.want == nil {
+				require.Error(t, err)
+				usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, body)
+				require.NoError(t, err)
+				assert.Empty(t, usage)
+				_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "render"}, ctx, map[string]any{"data": body})
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			task := map[string]any{"data": alibabaObject(t, v)["taskData"]}
+			rendered, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "render"}, ctx, task)
+			require.NoError(t, err)
+			assert.Equal(t, []any{tc.want}, alibabaObject(t, rendered)["data"])
+			usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, body)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]any{"images_small": 0.0, "images_medium": 0.0, "images_large": 1.0}, alibabaObject(t, usage))
+		})
+	}
 }
