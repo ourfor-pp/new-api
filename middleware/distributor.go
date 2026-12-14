@@ -681,7 +681,15 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)
 	common.SetContextKey(c, constant.ContextKeyChannelCreateTime, channel.CreatedTime)
 	common.SetContextKey(c, constant.ContextKeyChannelSetting, channel.GetSetting())
-	otherSettings := channel.GetOtherSettings()
+	var otherSettings dto.ChannelOtherSettings
+	if channel.Type == constant.ChannelTypeTaskPlugin {
+		// Do not clear unreadable plugin settings and then submit with defaults.
+		if channel.OtherSettings != "" && common.UnmarshalJsonStr(channel.OtherSettings, &otherSettings) != nil {
+			return types.NewError(errors.New("invalid task plugin channel settings"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
+	} else {
+		otherSettings = channel.GetOtherSettings()
+	}
 	// An ordinary request on a task plugin channel runs on the relay routes of
 	// its plugin, pinned for the request like a task relay pins its plugin.
 	var providerPlugin any

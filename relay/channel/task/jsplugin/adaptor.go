@@ -37,17 +37,18 @@ import (
 )
 
 type requestDescriptor struct {
-	ResponseType   string            `json:"responseType"`
-	URL            string            `json:"url"`
-	Method         string            `json:"method"`
-	Headers        map[string]string `json:"headers"`
-	Body           any               `json:"body"`
-	Credentialless bool              `json:"credentialless"`
-	Action         string            `json:"action"`
-	Model          string            `json:"model"`
-	RewriteModel   string            `json:"rewriteModel"`
-	BodyType       string            `json:"bodyType"`
-	Parts          []requestPart     `json:"parts"`
+	ResponseType       string            `json:"responseType"`
+	NoRetryAfterAccept bool              `json:"noRetryAfterAccept"`
+	URL                string            `json:"url"`
+	Method             string            `json:"method"`
+	Headers            map[string]string `json:"headers"`
+	Body               any               `json:"body"`
+	Credentialless     bool              `json:"credentialless"`
+	Action             string            `json:"action"`
+	Model              string            `json:"model"`
+	RewriteModel       string            `json:"rewriteModel"`
+	BodyType           string            `json:"bodyType"`
+	Parts              []requestPart     `json:"parts"`
 
 	// ContentPath and MimeType are read from buildContentRequest only: the
 	// artifact's bytes are a base64 string at that path of the JSON reply.
@@ -62,17 +63,18 @@ type requestDescriptor struct {
 // JSON order returns it: decoded from the JSON.stringify text of the result,
 // with the body kept as that text.
 type orderedRequestDescriptor struct {
-	ResponseType   string            `json:"responseType"`
-	URL            string            `json:"url"`
-	Method         string            `json:"method"`
-	Headers        map[string]string `json:"headers"`
-	Body           json.RawMessage   `json:"body"`
-	Credentialless bool              `json:"credentialless"`
-	Action         string            `json:"action"`
-	Model          string            `json:"model"`
-	RewriteModel   string            `json:"rewriteModel"`
-	BodyType       string            `json:"bodyType"`
-	Parts          []requestPart     `json:"parts"`
+	ResponseType       string            `json:"responseType"`
+	NoRetryAfterAccept bool              `json:"noRetryAfterAccept"`
+	URL                string            `json:"url"`
+	Method             string            `json:"method"`
+	Headers            map[string]string `json:"headers"`
+	Body               json.RawMessage   `json:"body"`
+	Credentialless     bool              `json:"credentialless"`
+	Action             string            `json:"action"`
+	Model              string            `json:"model"`
+	RewriteModel       string            `json:"rewriteModel"`
+	BodyType           string            `json:"bodyType"`
+	Parts              []requestPart     `json:"parts"`
 
 	ContentPath []any  `json:"contentPath"`
 	MimeType    string `json:"mimeType"`
@@ -133,9 +135,11 @@ const maxTaskArtifacts = 64
 const maxTaskPluginPersistedJSONBytes = 1 << 20
 
 type TaskAdaptor struct {
-	plugin         *pluginruntime.LoadedPlugin
-	info           *relaycommon.RelayInfo
-	submit         *requestDescriptor
+	plugin *pluginruntime.LoadedPlugin
+	info   *relaycommon.RelayInfo
+	submit *requestDescriptor
+	// Frozen with the submit descriptor for estimation and immediate settlement.
+	submitConfig   pluginruntime.RawJSON
 	routeRequest   *pluginruntime.RouteRequestContext
 	requestHeaders map[string]string
 	files          []map[string]any
@@ -653,10 +657,12 @@ func relaysSubmitEvents(c *gin.Context) bool {
 }
 
 // submitReplyLimit bounds the submit reply and each of its SSE events. A
-// native route that declares retainResult: false delivers the reply once and
-// never persists it, so it may be as large as a downloaded file, which lets a
-// vendor return Base64 images.
-func submitReplyLimit(c *gin.Context) int64 {
+// non-retained native route and immediate OpenAI Images results may carry
+// inline files. ParseResponse still caps every persisted task at 1 MiB.
+func submitReplyLimit(c *gin.Context, image bool) int64 {
+	if image {
+		return max(maxInlineFileBytes(), maxTaskPluginPersistedJSONBytes)
+	}
 	if value, exists := c.Get(pluginruntime.ContextKeyPinnedRoute); exists {
 		if pinned, ok := value.(pluginruntime.PinnedRoute); ok && pinned.Route.RetainResult != nil && !*pinned.Route.RetainResult {
 			return max(maxInlineFileBytes(), maxTaskPluginPersistedJSONBytes)
@@ -672,7 +678,12 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	streaming := a.submit != nil && a.submit.ResponseType == "sse"
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	eventStream := mediaType == "text/event-stream"
-	acceptedStream := streaming || eventStream
+	endpoint, _ := c.Get(pluginruntime.ContextKeyPinnedEndpoint)
+	pinned, _ := endpoint.(pluginruntime.PinnedEndpoint)
+	image := pinned.Protocol == pluginruntime.ProtocolOpenAIImage
+	// A 2xx image submission can already be billable even if the response
+	// is truncated or the plugin cannot decode it. Non-2xx bypass this hook.
+	acceptedSubmission := resp.StatusCode/100 == 2 && (image || (a.submit != nil && a.submit.NoRetryAfterAccept))
 	relayed := false
 	defer func() {
 		switch {
@@ -685,14 +696,14 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 			a.keepReservation = true
 			submitted = &channel.TaskSubmitResponse{UpstreamTaskID: info.PublicTaskID, Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: taskcommon.ProgressComplete}}
 			taskErr = nil
-		case acceptedStream:
+		case streaming || eventStream || acceptedSubmission:
 			taskErr.NoRetry = true
 		}
 	}()
 	if !streaming && eventStream {
 		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("unexpected SSE response for a JSON submission"), "plugin_submit_response_invalid", http.StatusBadGateway)
 	}
-	replyLimit := submitReplyLimit(c)
+	replyLimit := submitReplyLimit(c, image)
 	if eventStream {
 		// Every failure after accepting this stream is non-retryable: the
 		// upstream may already have performed billable work.
@@ -712,7 +723,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		var body []byte
 		body, err = io.ReadAll(io.LimitReader(resp.Body, replyLimit+1))
 		if err == nil && int64(len(body)) > replyLimit {
-			err = fmt.Errorf("task submit response exceeds size limit")
+			return nil, service.TaskErrorWrapper(errors.New("task submit response exceeds size limit"), "read_response_body_failed", http.StatusBadGateway, common.UpstreamAddresses(c)...)
 		}
 		responseBody = string(body)
 		var decoded any
@@ -721,9 +732,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		}
 	}
 	if err != nil {
-		failure := service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusBadGateway, common.UpstreamAddresses(c)...)
-		failure.NoRetry = streaming
-		return nil, failure
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusBadGateway, common.UpstreamAddresses(c)...)
 	}
 	headers := make(map[string][]string, len(resp.Header))
 	maps.Copy(headers, resp.Header)
@@ -1586,6 +1595,10 @@ func (a *TaskAdaptor) applyUpstreamCredentials(ctx map[string]any, channelType i
 // serves (meta.channelTypes) the channel's raw other setting as channelOther.
 func (a *TaskAdaptor) applyChannelContext(ctx map[string]any, channelType int) {
 	ctx["config"] = map[string]any{}
+	if channelType == constant.ChannelTypeTaskPlugin && a.submitConfig != nil {
+		ctx["config"] = a.submitConfig
+		return
+	}
 	if a.info == nil || !a.info.HasChannelMeta() || a.info.ChannelId == 0 || channelType == constant.ChannelTypeNewAPI {
 		return
 	}
@@ -1701,7 +1714,8 @@ func (a *TaskAdaptor) requestDescriptor(ctx context.Context, hook string, args .
 		return requestDescriptor{}, err
 	}
 	descriptor := requestDescriptor{
-		ResponseType: ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
+		NoRetryAfterAccept: ordered.NoRetryAfterAccept,
+		ResponseType:       ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
 		Credentialless: ordered.Credentialless, Action: ordered.Action, Model: ordered.Model,
 		RewriteModel: ordered.RewriteModel, BodyType: ordered.BodyType, Parts: ordered.Parts,
 		ContentPath: ordered.ContentPath, MimeType: ordered.MimeType,
@@ -1726,6 +1740,26 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 		return a.submit, nil
 	}
 	if info.HasChannelMeta() {
+		if info.ChannelType == constant.ChannelTypeTaskPlugin && a.plugin.Meta.ChannelConfig != nil {
+			// Prefer the selected channel. Direct driver invocations may only have an ID.
+			settings, selected := common.GetContextKeyType[kitdto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
+			if !selected {
+				settings = info.ChannelOtherSettings
+			}
+			if !selected && len(settings.PluginConfig) == 0 && info.ChannelId != 0 {
+				channel, err := model.CacheGetChannel(info.ChannelId)
+				if err != nil {
+					return nil, errors.New("task plugin channel config unavailable")
+				}
+				if channel.OtherSettings != "" && common.UnmarshalJsonStr(channel.OtherSettings, &settings) != nil {
+					return nil, errors.New("invalid task plugin channel config")
+				}
+			}
+			if len(settings.PluginConfig) > 0 && common.GetJsonType(settings.PluginConfig) != "object" {
+				return nil, errors.New("invalid task plugin channel config")
+			}
+			a.submitConfig = pluginruntime.RawJSON(a.plugin.ChannelConfigFor(settings.PluginConfig))
+		}
 		if err := a.useFreshSubmitCredential(c, info); err != nil {
 			return nil, err
 		}

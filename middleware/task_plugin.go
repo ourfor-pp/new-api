@@ -1163,6 +1163,10 @@ func buildTaskPluginRouteRequest(c *gin.Context) (pluginruntime.RouteRequestCont
 		}
 		defer body.Close()
 		reader := multipart.NewReader(body, boundary)
+		// ParseMultipartForm groups files and text by name, losing wire order.
+		// Keep only references into the validated groups, never the bytes.
+		var partOrder []map[string]any
+		textIndexes, fileIndexes := map[string]int{}, map[string]int{}
 		partCount := 0
 		fileCount := 0
 		fieldCount := 0
@@ -1199,6 +1203,8 @@ func buildTaskPluginRouteRequest(c *gin.Context) (pluginruntime.RouteRequestCont
 			}
 			filename := part.FileName()
 			if filename == "" {
+				partOrder = append(partOrder, map[string]any{"field": name, "index": textIndexes[name]})
+				textIndexes[name]++
 				fieldCount++
 				if fieldCount > maxTaskPluginFormFields {
 					part.Close()
@@ -1214,6 +1220,8 @@ func buildTaskPluginRouteRequest(c *gin.Context) (pluginruntime.RouteRequestCont
 				}
 				continue
 			}
+			partOrder = append(partOrder, map[string]any{"ref": pluginruntime.FileReference(name, fileIndexes[name])})
+			fileIndexes[name]++
 			fileCount++
 			if fileCount > maxTaskPluginFiles {
 				part.Close()
@@ -1283,7 +1291,7 @@ func buildTaskPluginRouteRequest(c *gin.Context) (pluginruntime.RouteRequestCont
 			}
 		}
 		requestContext.Files = files
-		requestContext.Body = map[string]any{"kind": string(pluginruntime.BodyMultipart), "fields": textFields, "files": files}
+		requestContext.Body = map[string]any{"kind": string(pluginruntime.BodyMultipart), "fields": textFields, "files": files, "partOrder": partOrder}
 	default:
 		return requestContext, fmt.Errorf("%w %q", errTaskPluginUnsupportedMediaType, mediaType)
 	}

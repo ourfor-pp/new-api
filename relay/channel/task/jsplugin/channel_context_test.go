@@ -84,3 +84,41 @@ func TestDriverContextCarriesTheChannelConfigAndOther(t *testing.T) {
 	assert.Equal(t, map[string]any{}, vertexChannel["config"], "a built-in channel type has no plugin config")
 	assert.Equal(t, `{"default":"us-east5"}`, vertexChannel["channelOther"])
 }
+
+func TestTaskSubmitConfigSnapshot(t *testing.T) {
+	useCredentialTestDB(t, &model.Channel{})
+	source := strings.ReplaceAll(channelContextTaskPlugin, "%KEY%", "task-config-snapshot") + `
+ export function extractUsage(ctx){return {image_count:ctx.config.region==="small"?1:2};}`
+	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{})
+	require.NoError(t, err)
+	ch := &model.Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Key: "test", OtherSettings: `{"plugin_config":{"region":"small"}}`}
+	require.NoError(t, model.DB.Create(ch).Error)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: ch.Type, ChannelId: ch.Id, ChannelBaseUrl: "https://example.org", ApiKey: "test"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/submit", nil)
+	c.Set("task_request", map[string]any{"prompt": "cup"})
+	adaptor := New(plugin)
+	adaptor.Init(info)
+	_, err = adaptor.BuildRequestBody(c, info)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Delete(ch).Error)
+	facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+	require.NoError(t, err)
+	assert.Equal(t, 1.0, facts["image_count"])
+	next := New(plugin)
+	next.Init(info)
+	_, err = next.BuildRequestBody(c, info)
+	require.ErrorContains(t, err, "channel config")
+	// Selection already loaded a valid snapshot. Rebinding must not use a stale ID lookup.
+	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{PluginConfig: json.RawMessage(`{"region":"small"}`)})
+	_, err = next.BuildRequestBody(c, info)
+	require.NoError(t, err)
+	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{PluginConfig: json.RawMessage(`[]`)})
+	facts, err = next.ExtractUsageFactsValidated(c, info)
+	require.NoError(t, err)
+	assert.Equal(t, 1.0, facts["image_count"])
+	invalid := New(plugin)
+	invalid.Init(info)
+	_, err = invalid.BuildRequestBody(c, info)
+	require.ErrorContains(t, err, "invalid task plugin channel config")
+}
