@@ -1311,6 +1311,24 @@ func TestDoubaoSeedream55(t *testing.T) {
 		_, err = decode(map[string]any{"prompt": "cup", "image": append(refs, ref)})
 		require.ErrorContains(t, err, "at most 10")
 	})
+	t.Run("watermark defaults off and honors an explicit choice", func(t *testing.T) {
+		for _, watermark := range []any{nil, false, true} {
+			req := map[string]any{"prompt": "cup"}
+			if watermark != nil {
+				req["watermark"] = watermark
+			}
+			intent, err := decode(req)
+			require.NoError(t, err)
+			submit, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"model": alias, "upstreamModel": target, "baseUrl": doubaoBaseURL, "requestBody": alibabaObject(t, intent)["requestBody"],
+			})
+			require.NoError(t, err)
+			body := alibabaObject(t, submit)["body"].(map[string]any)
+			assert.Equal(t, watermark == true, body["watermark"])
+		}
+		_, err := decode(map[string]any{"prompt": "cup", "watermark": nil})
+		require.ErrorContains(t, err, "watermark must be a boolean")
+	})
 	for key, val := range map[string]any{"n": 2, "mask": ref, "stream": true, "sequential_image_generation": "auto", "layer_decomposition": true, "quality": "ultra"} {
 		_, err := decode(map[string]any{"prompt": "cup", key: val})
 		require.ErrorContains(t, err, key)
@@ -1412,6 +1430,7 @@ func TestDoubaoSeedream55ProtocolVariants(t *testing.T) {
 	body := alibabaObject(t, v)["body"].(map[string]any)
 	assert.Equal(t, "b64_json", body["response_format"])
 	assert.Equal(t, "1.5K", body["size"])
+	assert.Equal(t, false, body["watermark"])
 	assert.NotContains(t, body, "background")
 	images := body["image"].([]any)
 	require.Len(t, images, 2)
@@ -1436,6 +1455,7 @@ func TestDoubaoSeedream55ProtocolVariants(t *testing.T) {
 		require.NoError(t, err)
 		body = alibabaObject(t, v)["body"].(map[string]any)
 		assert.Equal(t, "1.5K", body["size"])
+		assert.Equal(t, false, body["watermark"])
 		assert.Equal(t, []any{ref, ref}, body["image"])
 	}
 }

@@ -340,7 +340,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.0",
+  version: "1.5.1",
   channelConfig: {
     type: "object",
     properties: {
@@ -620,6 +620,8 @@ function convertImage(ctx) {
   body.model = model;
   if (profile === SEEDREAM_55) {
     delete body.seedream55_small_only;
+    // Ark adds a visible watermark by default. Preserve explicit client choices.
+    if (body.watermark === undefined) body.watermark = false;
     if (req.stream === true) throw new Error("stream is not supported by Seedream 5.5");
     if (req.n !== undefined && req.n !== 1) throw new Error("n must be 1");
     if (req.mask !== undefined) throw new Error("mask is not supported");
