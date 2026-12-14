@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
+	"image/png"
 	"io"
 	"maps"
 	"net/http"
@@ -1373,6 +1375,13 @@ func TestDoubaoSeedream55(t *testing.T) {
 
 const seedreamPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 
+func encodeSeedreamPNG(t *testing.T, img image.Image) string {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, img))
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
 func TestSeedream55MappedSubmissions(t *testing.T) {
 	_, plugin := newDoubaoPlugin(t)
 	const target = "doubao-seedream-5-5-261028"
@@ -1432,7 +1441,7 @@ func TestSeedream55MappedSubmissions(t *testing.T) {
 				assert.Equal(t, "transparent", body["background"])
 			} else {
 				assert.Equal(t, "url", body["response_format"])
-				_, failure := adaptor.ParseResponse(c, &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"` + seedreamPNG + `"}]}`))}, info)
+				_, failure := adaptor.ParseResponse(c, &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"` + encodeSeedreamPNG(t, image.NewGray(image.Rect(0, 0, 960, 960))) + `"}]}`))}, info)
 				require.NotNil(t, failure)
 				assert.Contains(t, failure.Message, "no image URL")
 				assert.True(t, failure.NoRetry)
@@ -1530,9 +1539,46 @@ func TestSeedream55SingleOutput(t *testing.T) {
 	_, plugin := newDoubaoPlugin(t)
 	ctx := map[string]any{"model": "alias", "upstreamModel": "doubao-seedream-5-5-261028", "publicTaskId": "public"}
 	var jpg bytes.Buffer
-	require.NoError(t, jpeg.Encode(&jpg, image.NewGray(image.Rect(0, 0, 1, 1)), nil))
+	require.NoError(t, jpeg.Encode(&jpg, image.NewGray(image.Rect(0, 0, 960, 960)), nil))
 	encodedJPEG := base64.StdEncoding.EncodeToString(jpg.Bytes())
 	const url = "https://example.org/one.png"
+	opaque := encodeSeedreamPNG(t, image.NewGray(image.Rect(0, 0, 960, 960)))
+	rgba := image.NewNRGBA(image.Rect(0, 0, 960, 960))
+	rgba.SetNRGBA(1, 1, color.NRGBA{R: 255, A: 255})
+	transparent := encodeSeedreamPNG(t, rgba)
+	for _, tc := range []struct {
+		name, payload, format, background string
+		valid                             bool
+	}{
+		{"PNG minimum", opaque, "png", "auto", true},
+		{"JPEG minimum", encodedJPEG, "jpeg", "auto", true},
+		{"transparent overrides jpeg", transparent, "jpeg", "transparent", true},
+		{"opaque PNG", opaque, "png", "transparent", false},
+		{"opaque JPEG", encodedJPEG, "jpeg", "transparent", false},
+		{"expected PNG", encodedJPEG, "png", "auto", false},
+		{"expected JPEG", opaque, "jpeg", "auto", false},
+		{"placeholder", seedreamPNG, "png", "auto", false},
+		{"below minimum", encodeSeedreamPNG(t, image.NewGray(image.Rect(0, 0, 959, 960))), "png", "auto", false},
+		{"extreme aspect", encodeSeedreamPNG(t, image.NewGray(image.Rect(0, 0, 4000, 240))), "png", "auto", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := maps.Clone(ctx)
+			req["requestBody"] = map[string]any{"output_format": tc.format, "background": tc.background}
+			item := map[string]any{"b64_json": tc.payload, "size": "3840x2160"}
+			resp := map[string]any{"body": map[string]any{"data": []any{item}}}
+			v, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", req, resp)
+			if tc.valid {
+				require.NoError(t, err)
+				assert.Equal(t, []any{map[string]any{"b64_json": tc.payload, "size": "960x960"}}, alibabaObject(t, alibabaObject(t, v)["taskData"])["data"])
+				return
+			}
+			require.Error(t, err)
+			item["url"] = url
+			v, err = plugin.Engine.Call(t.Context(), "parseSubmitResponse", req, resp)
+			require.NoError(t, err)
+			assert.Equal(t, []any{map[string]any{"url": url}}, alibabaObject(t, alibabaObject(t, v)["taskData"])["data"])
+		})
+	}
 	t.Run("reject damaged inline bytes before settlement", func(t *testing.T) {
 		raw, err := base64.StdEncoding.DecodeString(seedreamPNG)
 		require.NoError(t, err)
@@ -1602,7 +1648,7 @@ func TestSeedream55SingleOutput(t *testing.T) {
 		}
 	})
 	t.Run("conflicting dimensions preserve estimate", func(t *testing.T) {
-		body := map[string]any{"data": []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": seedreamPNG, "size": "1152x864"}}}
+		body := map[string]any{"data": []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": opaque, "size": "1152x864"}}}
 		usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, body)
 		require.NoError(t, err)
 		assert.Empty(t, usage)
@@ -1613,8 +1659,8 @@ func TestSeedream55SingleOutput(t *testing.T) {
 		want map[string]any
 	}{
 		{"object", map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"url": url}},
-		{"split", []any{map[string]any{"url": url}, map[string]any{"b64_json": seedreamPNG, "size": "3840x2160"}, map[string]any{"revised_prompt": "test"}}, map[string]any{"url": url, "b64_json": seedreamPNG}},
-		{"same dimensions", []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": seedreamPNG, "size": "3840 X 2160"}}, map[string]any{"url": url, "b64_json": seedreamPNG}},
+		{"split", []any{map[string]any{"url": url}, map[string]any{"b64_json": opaque, "size": "3840x2160"}, map[string]any{"revised_prompt": "test"}}, map[string]any{"url": url, "b64_json": opaque}},
+		{"same dimensions", []any{map[string]any{"url": url, "size": "3840x2160"}, map[string]any{"b64_json": opaque, "size": "3840 X 2160"}}, map[string]any{"url": url, "b64_json": opaque}},
 		{"jpeg", map[string]any{"b64_json": encodedJPEG, "size": "3840x2160"}, map[string]any{"b64_json": encodedJPEG}},
 		{"empty host", map[string]any{"url": "https://:"}, nil},
 		{"invalid port", map[string]any{"url": "https://cdn.example:65536/a.png"}, nil},
@@ -1625,7 +1671,7 @@ func TestSeedream55SingleOutput(t *testing.T) {
 		{"numeric base64", map[string]any{"b64_json": 42}, nil},
 		{"malformed base64", map[string]any{"b64_json": "ab==cd=="}, nil},
 		{"two URLs", []any{map[string]any{"url": url}, map[string]any{"url": "https://example.org/two.png"}}, nil},
-		{"two inline images", []any{map[string]any{"b64_json": seedreamPNG}, map[string]any{"b64_json": seedreamPNG}}, nil},
+		{"two inline images", []any{map[string]any{"b64_json": opaque}, map[string]any{"b64_json": opaque}}, nil},
 		{"empty", []any{map[string]any{"revised_prompt": "test"}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

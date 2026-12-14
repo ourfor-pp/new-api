@@ -6,6 +6,7 @@ export type UpstreamKind = "vendor" | "new_api";
 /** Host-injected on every driver hook context. With "new_api" the driver uses its own native-route prefix and the host already set Bearer credentials. */
 export interface UpstreamContext {kind: UpstreamKind}
 export type MutableJSON<T> = T extends readonly (infer Item)[] ? MutableJSON<Item>[] : T extends object ? {-readonly [Key in keyof T]: MutableJSON<T[Key]>} : T;
+export interface ImageInfo {readonly width: number; readonly height: number; readonly format: string; readonly transparent: boolean}
 export interface HostUtils {
   hasCapability(name: string): boolean;
   /** Returns a JSON value with independent, mutable JS objects and arrays. Limits are 4 MiB of encoded JSON, 32 levels below the root and 32,768 nodes. */
@@ -26,6 +27,8 @@ export interface HostUtils {
   isValidImageBase64?(value: string): boolean;
   /** Returns WIDTHxHEIGHT or an empty string. Shares the per-hook check with isValidImageBase64. */
   imageSizeBase64?(value: string): string;
+  /** Fully decoded image facts. Shares the same single check as imageSizeBase64. */
+  imageInfoBase64?(value: string): ImageInfo | null;
   volcSignV4(request: {method: string; url: string; headers?: Record<string, string>; body?: string; accessKey: string; secretKey: string; region?: string; service?: string; timestamp?: number}): Record<string, string>;
   /** Sends a synchronous request and returns redirects to the caller.
    * Driver hooks can read from the channel Base URL host and allowedHosts. login, refresh, revoke, exchangeKey and scheduled can also POST.
@@ -163,6 +166,8 @@ export declare function parseTaskResult(ctx: TaskQueryContext, body: unknown, re
 export declare function parseBatchResult(ctx: BatchQueryContext, body: unknown, response: HookHTTPResponse): readonly (NormalizedTaskResult & {taskId: string; data?: unknown; state?: unknown})[];
 export declare function extractUsage(ctx: DriverContext & {usagePurpose?: "facts" | "billing_ratios"}): Readonly<Record<string, string | number | boolean>> | null;
 export declare function extractUsageOnSubmit(ctx: DriverContext, taskData: unknown): Readonly<Record<string, string | number | boolean>> | null;
+/** Optional. Returning false keeps only the URL when the host downloads an image for Base64 conversion. */
+export declare function validateDownloadedImage(ctx: ProtocolDecodeContext, info: ImageInfo): boolean;
 export declare function extractUsageOnComplete(task: TaskQueryContext, result: NormalizedTaskResult, data: unknown): Readonly<Record<string, string | number | boolean>> | null;
 export declare function listArtifacts(task: {taskId: string; status: string; action: string; data: unknown; producerVersion: string}): readonly TaskArtifact[];
 export declare function buildContentRequest(ctx: DriverContext & {artifactKey: string; data: unknown; state?: unknown; upstreamTaskId: string; clientRequest: {method: "GET" | "HEAD"; headers: Readonly<Record<string, string>>}}): RequestDescriptor;

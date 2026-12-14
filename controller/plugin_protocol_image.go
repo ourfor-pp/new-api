@@ -190,8 +190,16 @@ func serveTaskPluginImageAttempt(c *gin.Context, pinned pluginruntime.PinnedEndp
 				continue
 			}
 			_, encoded, downloadErr := deps.downloadImage(url)
-			if downloadErr == nil && !validDownloadedImage(encoded) {
-				downloadErr = errors.New("invalid or incomplete downloaded image")
+			if downloadErr == nil {
+				info := downloadedImageInfo(encoded)
+				if info == nil {
+					downloadErr = errors.New("invalid or incomplete downloaded image")
+				} else if pinned.Plugin.Engine.HasExport("validateDownloadedImage") {
+					accepted, err := pinned.Plugin.Engine.CallPathWithAdmissionTimeout(c.Request.Context(), deps.admissionTimeout, "validateDownloadedImage", nil, protocolRequest.JSValue(), info)
+					if err != nil || accepted != true {
+						downloadErr = errors.New("downloaded image did not pass plugin validation")
+					}
+				}
 			}
 			if downloadErr != nil {
 				logger.LogWarn(c, common.LogText("task protocol image download failed; returning the upstream URL instead of b64_json: %s", common.MaskSensitiveInfo(downloadErr.Error(), common.UpstreamAddresses(c)...)))
@@ -205,20 +213,24 @@ func serveTaskPluginImageAttempt(c *gin.Context, pinned pluginruntime.PinnedEndp
 
 // The download may have returned an error page or truncated pixels with HTTP
 // 200. Bound allocations before decoding, allowing up to a square 4K raster.
-func validDownloadedImage(encoded string) bool {
+func downloadedImageInfo(encoded string) map[string]any {
 	if len(encoded) == 0 || len(encoded) > 64<<20 {
-		return false
+		return nil
 	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
 	if err != nil {
-		return false
+		return nil
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 16384 || cfg.Height > 16384 || cfg.Width > (4096*4096)/cfg.Height {
-		return false
+		return nil
 	}
-	_, _, err = image.Decode(bytes.NewReader(raw))
-	return err == nil
+	img, format, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	alpha, ok := img.(interface{ Opaque() bool })
+	return map[string]any{"width": cfg.Width, "height": cfg.Height, "format": format, "transparent": ok && !alpha.Opaque()}
 }
 
 // waitTaskPluginImageTask polls an asynchronous image task inside the client

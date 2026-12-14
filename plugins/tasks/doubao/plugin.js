@@ -340,7 +340,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.4",
+  version: "1.5.5",
   channelConfig: {
     type: "object",
     properties: {
@@ -742,9 +742,32 @@ function discardSeedream55Inline(image) {
   delete image.b64_json;
 }
 
+// Use decoded pixels, including actual transparency, before accepting an
+// inline result. A transparent request always overrides the requested format.
+function seedream55OutputMatches(info, request) {
+  if (!info) return false;
+  const pixels = info.width * info.height;
+  if (pixels < SEEDREAM_55.minPixels || pixels > SEEDREAM_55.maxPixels ||
+      info.width > info.height * 16 || info.height > info.width * 16) return false;
+  if (request.background === "transparent") return info.format === "png" && info.transparent;
+  return (info.format === "png" || info.format === "jpeg") &&
+    (request.output_format === undefined || request.output_format === info.format);
+}
+
+export function validateDownloadedImage(ctx, info) {
+  if (imageProfile(ctx) !== SEEDREAM_55) return true;
+  const body = ctx.body || {};
+  if (body.kind === "json") return seedream55OutputMatches(info, body.value || {});
+  const fields = body.fields || {};
+  return seedream55OutputMatches(info, {
+    background: (fields.background || [])[0],
+    output_format: (fields.output_format || [])[0],
+  });
+}
+
 // One 5.5 image may arrive as an object or as separate URL and Base64
 // entries. Keep ambiguous multi-output responses out of tier settlement.
-function seedream55Images(body, validateInline = false) {
+function seedream55Images(body, request = null) {
   const data = body && body.data;
   const entries = [];
   for (const item of imageEntries({ data: Array.isArray(data) ? data : [data] })) {
@@ -764,15 +787,16 @@ function seedream55Images(body, validateInline = false) {
   const url = entries.find((item) => item.url && !item.b64_json);
   const base64 = entries.find((item) => item.b64_json);
   if (!base64 || entries.length > 2 || (entries.length === 2 && (!url || base64.url))) return entries;
-  if (validateInline) {
+  if (request) {
     // Only a successfully decoded alternative may contribute dimensions.
-    const size = typeof utils.imageSizeBase64 === "function" && utils.imageSizeBase64(base64.b64_json);
-    if (!size) {
+    const info = typeof utils.imageInfoBase64 === "function" && utils.imageInfoBase64(base64.b64_json);
+    if (!seedream55OutputMatches(info, request)) {
       if (url) return [url];
       if (!base64.url) throw new Error("Seedream 5.5 returned an invalid or incomplete image");
       discardSeedream55Inline(base64);
       return [base64];
     }
+    const size = info.width + "x" + info.height;
     for (const entry of entries) {
       const dims = imageSizePixels(entry.size);
       if (entry.size && (!dims || dims.width + "x" + dims.height !== size)) {
@@ -817,8 +841,8 @@ function imageUsage(body, profile, config) {
     const payloads = seedream55Images(body);
     if (payloads.length !== 1 || (usage.generated_images !== undefined && usage.generated_images !== 1)) return {};
     const dims = imageSizePixels(payloads[0].size);
-    const validSize = dims && dims.pixels <= profile.maxPixels && (payloads[0].b64_json ||
-      (dims.pixels >= profile.minPixels && dims.width <= dims.height * 16 && dims.height <= dims.width * 16));
+    const validSize = dims && dims.pixels >= profile.minPixels && dims.pixels <= profile.maxPixels &&
+      dims.width <= dims.height * 16 && dims.height <= dims.width * 16;
     const measured = validSize ? seedream55Output(dims.pixels) : {};
     if (config && config.seedream55_small_only === true && (measured.images_medium || measured.images_large)) {
       // Preserve the actual dimensions in the result, but cap the customer's bill.
@@ -991,7 +1015,7 @@ export const native = {
 export function buildSubmitRequest(ctx) {
   if (imageTask(ctx)) {
     const converted = convertImage(ctx);
-    if (imageProfile(ctx) === SEEDREAM_55 && converted.body.response_format === "b64_json" && typeof utils.imageSizeBase64 !== "function")
+    if (imageProfile(ctx) === SEEDREAM_55 && converted.body.response_format === "b64_json" && typeof utils.imageInfoBase64 !== "function")
       throw new Error("Seedream 5.5 inline images require gateway image validation support");
     const streaming = converted.body.stream === true;
     return {
@@ -1078,7 +1102,7 @@ export function parseSubmitResponse(ctx, resp) {
     const body = resp.body;
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("invalid image generation response");
     const is55 = imageProfile(ctx) === SEEDREAM_55;
-    const payloads = is55 ? seedream55Images(body, true) : deliveredImages(body);
+    const payloads = is55 ? seedream55Images(body, ctx.requestBody || {}) : deliveredImages(body);
     if (is55 && payloads.length > 1) throw new Error("Seedream 5.5 returned multiple images for a single request");
     // The synchronous API has no vendor task; keep the host-issued public id.
     const taskId = trimmed(ctx.publicTaskId);
