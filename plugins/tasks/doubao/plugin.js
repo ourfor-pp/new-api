@@ -340,7 +340,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.0",
+  version: "1.5.0-sxh.1",
   channelConfig: {
     type: "object",
     properties: {
