@@ -131,6 +131,15 @@ const IMAGE_ACTIONS = ["text_to_image", "image_to_image"];
 // Official Seedream pricing boundary: every output image at or below 2.61
 // megapixels (1.5K and below) is priced separately from images above it.
 const IMAGE_TIER_MAX_PIXELS = 2610000;
+const MEDIUM_TIER_MAX_PIXELS = 4630000;
+const SEEDREAM_55_POLICIES = {
+  original: { ceiling: SEEDREAM_55.maxPixels },
+  small_limit: { ceiling: IMAGE_TIER_MAX_PIXELS },
+  medium_limit: { ceiling: MEDIUM_TIER_MAX_PIXELS },
+  small_max: { ceiling: IMAGE_TIER_MAX_PIXELS, maximize: true },
+  medium_max: { ceiling: MEDIUM_TIER_MAX_PIXELS, maximize: true },
+  large_max: { ceiling: SEEDREAM_55.maxPixels, maximize: true },
+};
 // Documented output ceiling: 15 images per group request, or one base image plus 16 layers.
 const MAX_IMAGE_OUTPUTS = 17;
 // Documented reference-image ceiling across Seedream models; bounds usage.input_images.
@@ -232,8 +241,8 @@ function seedreamUsageFacts(lower, higher, inputImages, layered) {
 function seedream55Output(pixels) {
   return {
     images_small: pixels <= IMAGE_TIER_MAX_PIXELS ? 1 : 0,
-    images_medium: pixels > IMAGE_TIER_MAX_PIXELS && pixels <= 4630000 ? 1 : 0,
-    images_large: pixels > 4630000 ? 1 : 0,
+    images_medium: pixels > IMAGE_TIER_MAX_PIXELS && pixels <= MEDIUM_TIER_MAX_PIXELS ? 1 : 0,
+    images_large: pixels > MEDIUM_TIER_MAX_PIXELS ? 1 : 0,
   };
 }
 
@@ -340,14 +349,28 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.5",
+  version: "1.6.0",
   channelConfig: {
     type: "object",
     properties: {
+      seedream55_size_policy: {
+        type: "string",
+        title: { en: "Seedream 5.5 output size", zh: "Seedream 5.5 输出尺寸策略" },
+        description: { en: "Overrides the legacy first-tier switch when set. Maximum sizes preserve the requested aspect ratio and default to square", zh: "设置后优先于旧版第一档开关。固定最大尺寸时按请求比例缩放，未指定宽高比时使用正方形" },
+        enum: Object.keys(SEEDREAM_55_POLICIES),
+        enumTitles: [
+          { en: "Follow request", zh: "跟随请求" },
+          { en: "Limit to tier 1", zh: "限制第一档" },
+          { en: "Limit to tier 2", zh: "限制第二档" },
+          { en: "Maximize within tier 1", zh: "固定第一档最大" },
+          { en: "Maximize within tier 2", zh: "固定第二档最大" },
+          { en: "Maximize within tier 3", zh: "固定第三档最大" },
+        ],
+      },
       seedream55_small_only: {
         type: "boolean",
         default: false,
-        title: { en: "Limit Seedream 5.5 output to the first tier", zh: "限制 Seedream 5.5 输出为第一档" },
+        title: { en: "Legacy first-tier limit for Seedream 5.5", zh: "旧版 Seedream 5.5 第一档限制" },
         description: { en: "Use 1.5K for auto, scale down large requests and cap billing at the first output tier", zh: "自动尺寸使用 1.5K，大图等比缩小，输出结算封顶第一档" },
       },
     },
@@ -543,7 +566,41 @@ const SMALL_CLIENT_PRESETS = {
   "1344x576": "1568x672",
 };
 
-function seedream55Size(value, smallOnly) {
+function seedream55Policy(config) {
+  const { seedream55_size_policy: policy, seedream55_small_only: legacy } = config || {};
+  if (legacy !== undefined && typeof legacy !== "boolean") throw new Error("invalid Seedream 5.5 channel size limit");
+  if (policy === undefined) return legacy ? SEEDREAM_55_POLICIES.small_limit : SEEDREAM_55_POLICIES.original;
+  if (typeof policy !== "string" || !Object.keys(SEEDREAM_55_POLICIES).includes(policy))
+    throw new Error("invalid Seedream 5.5 channel size policy");
+  return SEEDREAM_55_POLICIES[policy];
+}
+
+function reducedImageRatio(dims) {
+  let a = dims.width, b = dims.height;
+  while (b) [a, b] = [b, a % b];
+  return { w: dims.width / a, h: dims.height / a };
+}
+
+// Prefer exact proportions within 1% of the tier ceiling. For near-coprime
+// ratios round the scaled sides without crossing either model boundary.
+function seedream55MaxSize(dims, ceiling) {
+  const { w, h } = dims ? reducedImageRatio(dims) : { w: 1, h: 1 };
+  const scale = Math.sqrt(ceiling / (w * h));
+  const multiple = Math.floor(scale);
+  if (w * h * multiple * multiple >= ceiling * 0.99)
+    return imageSize(w * multiple + "x" + h * multiple, SEEDREAM_55, false);
+  const short = Math.floor(Math.min(w, h) * scale);
+  const long = Math.min(Math.round(Math.max(w, h) * scale), Math.floor(ceiling / short), 16 * short);
+  return imageSize(h > w ? short + "x" + long : long + "x" + short, SEEDREAM_55, false);
+}
+
+function seedream55Size(value, policy) {
+  const size = seedream55RequestSize(value, policy === SEEDREAM_55_POLICIES.small_limit);
+  if (!policy.maximize && size.pixels <= policy.ceiling) return size;
+  return seedream55MaxSize(imageSizePixels(value), policy.ceiling);
+}
+
+function seedream55RequestSize(value, smallOnly) {
   if (value === undefined || (typeof value === "string" && trimmed(value).toLowerCase() === "auto"))
     return imageSize(smallOnly ? "1.5K" : undefined, SEEDREAM_55, false);
   const dims = typeof value === "string" ? imageSizePixels(value) : null;
@@ -554,9 +611,7 @@ function seedream55Size(value, smallOnly) {
     // Use the smallest multiple of the reduced aspect ratio that meets
     // the minimum. For near-coprime dimensions the next exact size can
     // exceed 1K, so round each scaled side up to the nearest pixel instead.
-    let a = dims.width, b = dims.height;
-    while (b) [a, b] = [b, a % b];
-    const w = dims.width / a, h = dims.height / a;
+    const { w, h } = reducedImageRatio(dims);
     const scale = Math.sqrt(SEEDREAM_55.minPixels / (w * h));
     const multiple = Math.ceil(scale);
     if (w * h * multiple * multiple <= IMAGE_PRESET_PIXELS["1K"])
@@ -620,6 +675,7 @@ function convertImage(ctx) {
   body.model = model;
   if (profile === SEEDREAM_55) {
     delete body.seedream55_small_only;
+    delete body.seedream55_size_policy;
     // Ark adds a visible watermark by default. Preserve explicit client choices.
     if (body.watermark === undefined) body.watermark = false;
     if (req.stream === true) throw new Error("stream is not supported by Seedream 5.5");
@@ -693,9 +749,7 @@ function convertImage(ctx) {
     maxImages = options.max_images;
   }
   if (profile === SEEDREAM_55) {
-    const smallOnly = (ctx.config || {}).seedream55_small_only;
-    if (smallOnly !== undefined && typeof smallOnly !== "boolean") throw new Error("invalid Seedream 5.5 channel size limit");
-    const size = seedream55Size(body.size, smallOnly === true);
+    const size = seedream55Size(body.size, seedream55Policy(ctx.config));
     if (size.size === undefined) delete body.size;
     else body.size = size.size;
     return {
@@ -844,10 +898,11 @@ function imageUsage(body, profile, config) {
     const validSize = dims && dims.pixels >= profile.minPixels && dims.pixels <= profile.maxPixels &&
       dims.width <= dims.height * 16 && dims.height <= dims.width * 16;
     const measured = validSize ? seedream55Output(dims.pixels) : {};
-    if (config && config.seedream55_small_only === true && (measured.images_medium || measured.images_large)) {
+    const ceiling = seedream55Policy(config).ceiling;
+    if (validSize && dims.pixels > ceiling) {
       // Preserve the actual dimensions in the result, but cap the customer's bill.
       if (typeof console.warn === "function") console.warn("image_above_channel_tier");
-      Object.assign(measured, seedream55Output(IMAGE_TIER_MAX_PIXELS));
+      Object.assign(measured, seedream55Output(ceiling));
     }
     if (Number.isInteger(usage.input_images) && usage.input_images >= 0 && usage.input_images <= profile.maxReferenceImages)
       measured.input_images = usage.input_images;

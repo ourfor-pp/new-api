@@ -1305,6 +1305,50 @@ func TestDoubaoSeedream55(t *testing.T) {
 			}
 		})
 	}
+	_, err = plugin.ValidateChannelConfig([]byte(`{"seedream55_size_policy":"other"}`))
+	require.Error(t, err)
+	for _, tc := range []struct{ policy, size, sent, tier, settled string }{
+		{"original", "3840x2160", "3840x2160", "large", "large"},
+		{"small_limit", "2K", "1.5K", "small", "small"},
+		{"medium_limit", "1K", "1K", "small", "medium"},
+		{"medium_limit", "4630x1000", "4630x1000", "medium", "medium"},
+		{"medium_limit", "3840x2160", "2864x1611", "medium", "medium"},
+		{"small_max", "auto", "1615x1615", "small", "small"},
+		{"medium_max", "768x768", "2151x2151", "medium", "medium"},
+		{"medium_max", "1.5K", "2151x2151", "medium", "medium"},
+		{"medium_max", "auto", "2151x2151", "medium", "medium"},
+		{"medium_max", "1024x576", "2864x1611", "medium", "medium"},
+		{"medium_max", "2160x3840", "1611x2864", "medium", "medium"},
+		{"medium_max", "959x960", "2150x2153", "medium", "medium"},
+		{"medium_max", "16x1", "8592x537", "medium", "medium"},
+		{"large_max", "1x16", "720x11520", "large", "large"},
+		{"large_max", "auto", "2880x2880", "large", "large"},
+	} {
+		t.Run(tc.policy+"/"+tc.size, func(t *testing.T) {
+			cfg, err := plugin.ValidateChannelConfig([]byte(fmt.Sprintf(`{"seedream55_size_policy":%q,"seedream55_small_only":true}`, tc.policy)))
+			require.NoError(t, err)
+			var settings map[string]any
+			require.NoError(t, common.Unmarshal(cfg, &settings))
+			intent, err := decode(map[string]any{"prompt": "cup", "image": []string{ref, ref}, "size": tc.size, "seedream55_size_policy": "large_max"})
+			require.NoError(t, err)
+			ctx := map[string]any{"model": alias, "upstreamModel": target, "config": settings, "baseUrl": doubaoBaseURL, "requestBody": alibabaObject(t, intent)["requestBody"], "usagePurpose": "facts"}
+			v, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+			require.NoError(t, err)
+			body := alibabaObject(t, v)["body"].(map[string]any)
+			assert.Equal(t, tc.sent, body["size"])
+			assert.NotContains(t, body, "seedream55_size_policy")
+			v, err = plugin.Engine.Call(t.Context(), "extractUsage", ctx)
+			require.NoError(t, err)
+			want := map[string]any{"images_small": 0.0, "images_medium": 0.0, "images_large": 0.0, "input_images": 2.0}
+			want["images_"+tc.tier] = 1.0
+			assert.Equal(t, want, alibabaObject(t, v))
+			v, err = plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, map[string]any{"data": []any{map[string]any{"url": ref, "size": "3840x2160"}}, "usage": map[string]any{"input_images": 2}})
+			require.NoError(t, err)
+			want["images_"+tc.tier] = 0.0
+			want["images_"+tc.settled] = 1.0
+			assert.Equal(t, want, alibabaObject(t, v))
+		})
+	}
 	t.Run("reference order and limit", func(t *testing.T) {
 		refs := slices.Repeat([]string{ref, "iVBORw0KGgo="}, 5)
 		v, err := decode(map[string]any{"prompt": "cup", "image": refs})
