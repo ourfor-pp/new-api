@@ -1349,6 +1349,34 @@ func TestDoubaoSeedream55(t *testing.T) {
 			assert.Equal(t, want, alibabaObject(t, v))
 		})
 	}
+	t.Run("channel size overrides follow the pinned client model", func(t *testing.T) {
+		_, err := plugin.ValidateChannelConfig([]byte(`{"seedream55_model_policies":{"premium":"invalid"}}`))
+		require.Error(t, err)
+		cfg, err := plugin.ValidateChannelConfig([]byte(`{"seedream55_small_only":true,"seedream55_size_policy":"original","seedream55_model_policies":{"basic":"small_limit","premium":"medium_max"}}`))
+		require.NoError(t, err)
+		var settings map[string]any
+		require.NoError(t, common.Unmarshal(cfg, &settings))
+		for _, tc := range []struct{ model, sent, tier string }{
+			{"basic", "2048x1152", "small"}, {"premium", "2864x1611", "medium"}, {"Premium", "3840x2160", "large"}, {"toString", "3840x2160", "large"},
+		} {
+			ctx := map[string]any{"model": tc.model, "upstreamModel": target, "config": settings, "baseUrl": doubaoBaseURL, "usagePurpose": "facts",
+				"requestBody": map[string]any{"model": "basic", "prompt": "cup", "size": "3840x2160", "seedream55_model_policies": map[string]any{tc.model: "large_max"}}}
+			v, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+			require.NoError(t, err)
+			body := alibabaObject(t, v)["body"].(map[string]any)
+			assert.Equal(t, target, body["model"])
+			assert.Equal(t, tc.sent, body["size"])
+			assert.NotContains(t, body, "seedream55_model_policies")
+			v, err = plugin.Engine.Call(t.Context(), "extractUsage", ctx)
+			require.NoError(t, err)
+			want := map[string]any{"images_small": 0.0, "images_medium": 0.0, "images_large": 0.0, "input_images": 0.0}
+			want["images_"+tc.tier] = 1.0
+			assert.Equal(t, want, alibabaObject(t, v))
+			v, err = plugin.Engine.Call(t.Context(), "extractUsageOnComplete", ctx, map[string]any{}, map[string]any{"data": []any{map[string]any{"url": ref, "size": "3840x2160"}}, "usage": map[string]any{"input_images": 0}})
+			require.NoError(t, err)
+			assert.Equal(t, want, alibabaObject(t, v))
+		}
+	})
 	t.Run("reference order and limit", func(t *testing.T) {
 		refs := slices.Repeat([]string{ref, "iVBORw0KGgo="}, 5)
 		v, err := decode(map[string]any{"prompt": "cup", "image": refs})

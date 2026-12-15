@@ -340,6 +340,20 @@ function capabilityUsageProfiles(models, usageSchema, usageExamples) {
   return profiles.map((profile) => ({ models: profile.models, schema: profile.schema, examples: profile.examples }));
 }
 
+const SEEDREAM_55_SIZE_FIELD = {
+  type: "string",
+  title: { en: "Size policy", zh: "尺寸策略" },
+  enum: Object.keys(SEEDREAM_55_POLICIES),
+  enumTitles: [
+    { en: "Follow request", zh: "跟随请求" },
+    { en: "Limit to tier 1", zh: "限制第一档" },
+    { en: "Limit to tier 2", zh: "限制第二档" },
+    { en: "Maximize within tier 1", zh: "固定第一档最大" },
+    { en: "Maximize within tier 2", zh: "固定第二档最大" },
+    { en: "Maximize within tier 3", zh: "固定第三档最大" },
+  ],
+};
+
 export const meta = {
   apiVersion: 1,
   key: "doubao",
@@ -349,23 +363,20 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.6.0",
+  version: "1.6.1",
   channelConfig: {
     type: "object",
     properties: {
       seedream55_size_policy: {
-        type: "string",
+        ...SEEDREAM_55_SIZE_FIELD,
         title: { en: "Seedream 5.5 output size", zh: "Seedream 5.5 输出尺寸策略" },
         description: { en: "Overrides the legacy first-tier switch when set. Maximum sizes preserve the requested aspect ratio and default to square", zh: "设置后优先于旧版第一档开关。固定最大尺寸时按请求比例缩放，未指定宽高比时使用正方形" },
-        enum: Object.keys(SEEDREAM_55_POLICIES),
-        enumTitles: [
-          { en: "Follow request", zh: "跟随请求" },
-          { en: "Limit to tier 1", zh: "限制第一档" },
-          { en: "Limit to tier 2", zh: "限制第二档" },
-          { en: "Maximize within tier 1", zh: "固定第一档最大" },
-          { en: "Maximize within tier 2", zh: "固定第二档最大" },
-          { en: "Maximize within tier 3", zh: "固定第三档最大" },
-        ],
+      },
+      seedream55_model_policies: {
+        type: "object",
+        title: { en: "Seedream 5.5 size by client model", zh: "按客户端模型设置 Seedream 5.5 尺寸" },
+        description: { en: "Use the exact model name before channel mapping. Unlisted names use the channel policy", zh: "填写渠道映射前的完整模型名，未列出的模型沿用渠道策略" },
+        additionalProperties: SEEDREAM_55_SIZE_FIELD,
       },
       seedream55_small_only: {
         type: "boolean",
@@ -566,8 +577,10 @@ const SMALL_CLIENT_PRESETS = {
   "1344x576": "1568x672",
 };
 
-function seedream55Policy(config) {
-  const { seedream55_size_policy: policy, seedream55_small_only: legacy } = config || {};
+function seedream55Policy(ctx) {
+  const { seedream55_model_policies: overrides, seedream55_size_policy: fallback, seedream55_small_only: legacy } = ctx.config || {};
+  // Resolve the channel override by the host-pinned alias, never by the request body.
+  const policy = overrides && Object.prototype.hasOwnProperty.call(overrides, ctx.model) ? overrides[ctx.model] : fallback;
   if (legacy !== undefined && typeof legacy !== "boolean") throw new Error("invalid Seedream 5.5 channel size limit");
   if (policy === undefined) return legacy ? SEEDREAM_55_POLICIES.small_limit : SEEDREAM_55_POLICIES.original;
   if (typeof policy !== "string" || !Object.keys(SEEDREAM_55_POLICIES).includes(policy))
@@ -676,6 +689,7 @@ function convertImage(ctx) {
   if (profile === SEEDREAM_55) {
     delete body.seedream55_small_only;
     delete body.seedream55_size_policy;
+    delete body.seedream55_model_policies;
     // Ark adds a visible watermark by default. Preserve explicit client choices.
     if (body.watermark === undefined) body.watermark = false;
     if (req.stream === true) throw new Error("stream is not supported by Seedream 5.5");
@@ -749,7 +763,7 @@ function convertImage(ctx) {
     maxImages = options.max_images;
   }
   if (profile === SEEDREAM_55) {
-    const size = seedream55Size(body.size, seedream55Policy(ctx.config));
+    const size = seedream55Size(body.size, seedream55Policy(ctx));
     if (size.size === undefined) delete body.size;
     else body.size = size.size;
     return {
@@ -889,7 +903,8 @@ function imagePayloads(body) {
 // parseable size keep the submit-time tier estimate, except on single-tier
 // models where every payload is the upper tier; usage.input_images replaces
 // the estimated reference count only when it is a bounded integer.
-function imageUsage(body, profile, config) {
+function imageUsage(body, task) {
+  const profile = imageProfile(task);
   const usage = body.usage || {};
   if (profile === SEEDREAM_55) {
     const payloads = seedream55Images(body);
@@ -898,7 +913,7 @@ function imageUsage(body, profile, config) {
     const validSize = dims && dims.pixels >= profile.minPixels && dims.pixels <= profile.maxPixels &&
       dims.width <= dims.height * 16 && dims.height <= dims.width * 16;
     const measured = validSize ? seedream55Output(dims.pixels) : {};
-    const ceiling = seedream55Policy(config).ceiling;
+    const ceiling = seedream55Policy(task).ceiling;
     if (validSize && dims.pixels > ceiling) {
       // Preserve the actual dimensions in the result, but cap the customer's bill.
       if (typeof console.warn === "function") console.warn("image_above_channel_tier");
@@ -1302,7 +1317,7 @@ export function buildContentRequest(ctx) {
 }
 
 export function extractUsageOnComplete(task, taskResult, body) {
-  if (imageTask(task)) return imageUsage(body || {}, imageProfile(task), task.config);
+  if (imageTask(task)) return imageUsage(body || {}, task);
   if (!body || body.status !== "succeeded") return {};
   const facts = {};
   const usage = body.usage || {};
