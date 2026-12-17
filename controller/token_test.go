@@ -1118,7 +1118,8 @@ func TestTokenAdjustmentAndAttributesHTTPContract(t *testing.T) {
 
 func TestManagerIntegrationHTTPContracts(t *testing.T) {
 	db := openTokenControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenProvision{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenProvision{}, &model.TokenCredit{}, &model.Log{}, &model.Channel{}))
+	require.NoError(t, db.Create(&model.Channel{Name: "共识测试渠道", Type: 1, Key: "channel-secret-token", Status: 1}).Error)
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "integration-owner", Password: "test-only"}).Error)
 	target := model.Token{UserId: 7, Name: "同名", Key: "integration-secret-key", RemainQuota: 100, UsedQuota: 20, ExpiredTime: -1, Status: 1}
 	require.NoError(t, db.Create(&target).Error)
@@ -1133,9 +1134,11 @@ func TestManagerIntegrationHTTPContracts(t *testing.T) {
 	engine.Use(func(c *gin.Context) { c.Set("id", owner); c.Set("role", role); c.Next() })
 	engine.POST("/token/", AddToken)
 	engine.POST("/token/provisions", CreateTokenProvision)
+	engine.POST("/token/:id/quota-adjustments", AdjustTokenQuota)
 	engine.GET("/token/provisions/:operation_id", GetTokenProvision)
 	engine.POST("/token/snapshots", middleware.RequirePermission(authz.TokenUsageRead), GetTokenSnapshots)
 	engine.POST("/token/usage-summary", middleware.RequirePermission(authz.TokenUsageRead), GetManagerUsageSummary)
+	engine.POST("/token/cost-breakdown", middleware.RequirePermission(authz.TokenUsageRead), middleware.RequirePermission(authz.ChannelRead), GetManagerCostBreakdown)
 	engine.GET("/token/:id/usage/:section", middleware.RequirePermission(authz.TokenUsageRead), GetTokenUsageSection)
 	send := func(method, path, body string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
@@ -1144,6 +1147,7 @@ func TestManagerIntegrationHTTPContracts(t *testing.T) {
 		assert.NotContains(t, w.Body.String(), foreign.Key)
 		assert.NotContains(t, w.Body.String(), "private-log-content")
 		assert.NotContains(t, w.Body.String(), "192.0.2.123")
+		assert.NotContains(t, w.Body.String(), "channel-secret-token")
 		return w
 	}
 	legacy := send("POST", "/token/", `{"operation_id":123,"name":"legacy-unknown-field","remain_quota":0,"expired_time":-1,"group":"default"}`)
@@ -1178,11 +1182,41 @@ func TestManagerIntegrationHTTPContracts(t *testing.T) {
 	require.Equal(t, 200, summary.Code, summary.Body.String())
 	assert.Contains(t, summary.Body.String(), `"quota":"12"`)
 	assert.Equal(t, 400, send("POST", "/token/usage-summary", `{"start_timestamp":0}`).Code)
+	breakdownBody := fmt.Sprintf(`{"start_timestamp":%d,"end_timestamp":%d,"bucket_seconds":86400}`, end-86400, end)
+	breakdown := send("POST", "/token/cost-breakdown", breakdownBody)
+	require.Equal(t, 200, breakdown.Code, breakdown.Body.String())
+	assert.Contains(t, breakdown.Body.String(), `"scope":"all"`)
+	assert.Contains(t, breakdown.Body.String(), `"quota":"12"`)
+	assert.Equal(t, 400, send("POST", "/token/cost-breakdown", `{"start_timestamp":0}`).Code)
+	// 人工收回 Key 余额不冲减已发生的模型消耗。
+	adjustment := fmt.Sprintf(`{"operation_id":"manual_refund","quota_delta":"-25","minimum_remaining":"1","expected_token_fingerprint":"%x"}`, sha256.Sum256([]byte(target.Key)))
+	require.Equal(t, 201, send("POST", fmt.Sprintf("/token/%d/quota-adjustments", target.Id), adjustment).Code)
+	require.Contains(t, send("POST", "/token/snapshots", snapshotBody).Body.String(), `"remain_quota":"75"`)
+	after := send("POST", "/token/cost-breakdown", fmt.Sprintf(`{"start_timestamp":%d,"end_timestamp":%d,"bucket_seconds":86400}`, end-86400, time.Now().Unix()+1))
+	require.Equal(t, 200, after.Code)
+	var report struct {
+		Data model.ManagerCostBreakdown `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(after.Body.Bytes(), &report))
+	require.Len(t, report.Data.Items, 1)
+	assert.EqualValues(t, 12, report.Data.Items[0].Quota)
+	assert.EqualValues(t, 1, report.Data.Items[0].Requests)
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = wasMaster })
+	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(db))
+	role = common.RoleAdminUser
+	require.Equal(t, 200, send("POST", "/token/cost-breakdown", breakdownBody).Code)
+	require.NoError(t, authz.SetUserPermissions(owner, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionRead: false}}))
+	require.Equal(t, 200, send("POST", "/token/usage-summary", summaryBody).Code)
+	assert.Equal(t, 403, send("POST", "/token/cost-breakdown", breakdownBody).Code)
 	owner = 8
 	assert.Equal(t, 404, send("GET", "/token/provisions/http_provision", "").Code)
 	assert.Equal(t, 404, send("GET", historyPath, "").Code)
 	owner, role = 7, common.RoleCommonUser
 	assert.Equal(t, 403, send("POST", "/token/snapshots", snapshotBody).Code)
 	assert.Equal(t, 403, send("POST", "/token/usage-summary", summaryBody).Code)
+	assert.Equal(t, 403, send("POST", "/token/cost-breakdown", breakdownBody).Code)
 	assert.Equal(t, 403, send("GET", historyPath, "").Code)
 }

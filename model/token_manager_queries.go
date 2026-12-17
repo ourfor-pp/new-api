@@ -224,3 +224,85 @@ func ReadManagerUsageSummary(ctx context.Context, owner int, start, end, sevenSt
 	}
 	return result, nil
 }
+
+var ErrCostRangeTooLarge = errors.New("cost breakdown exceeds row limit")
+
+type ManagerChannelInfo struct {
+	ID     int    `json:"id"`
+	Name   string `json:"name"`
+	Type   int    `json:"type"`
+	Status int    `json:"status"`
+}
+
+type ManagerCostBucket struct {
+	CreatedAt        int64  `json:"created_at"`
+	ChannelID        int    `json:"channel_id"`
+	ModelName        string `json:"model_name"`
+	Quota            int64  `json:"quota,string"`
+	Requests         int64  `json:"requests,string"`
+	PromptTokens     int64  `json:"prompt_tokens,string"`
+	CompletionTokens int64  `json:"completion_tokens,string"`
+}
+
+type ManagerCostBreakdown struct {
+	UserID   int                  `json:"user_id"`
+	Scope    string               `json:"scope"`
+	Through  string               `json:"through"`
+	Channels []ManagerChannelInfo `json:"channels"`
+	Items    []ManagerCostBucket  `json:"items"`
+}
+
+func ReadManagerCostBreakdown(ctx context.Context, owner int, role int, start, end int64, bucket int, now time.Time) (ManagerCostBreakdown, error) {
+	scope := "owner"
+	if role >= common.RoleAdminUser {
+		scope = "all"
+	}
+	result := ManagerCostBreakdown{
+		UserID:   owner,
+		Scope:    scope,
+		Channels: []ManagerChannelInfo{},
+		Items:    []ManagerCostBucket{},
+	}
+	maxSpan := int64(31 * 86400)
+	if bucket == 86400 {
+		maxSpan = int64(366 * 86400)
+	}
+	if owner <= 0 || start <= 0 || end < start || end > now.Unix()+60 || (bucket != 3600 && bucket != 86400) || end-start > maxSpan {
+		return result, ErrTokenUsageInvalid
+	}
+	if !common.LogConsumeEnabled {
+		return result, ErrTokenUsageLogsDisabled
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return result, ErrTokenUsageUnsupported
+	}
+	result.Through = time.Unix(end, 0).UTC().Format(time.RFC3339)
+	bucketExpression := fmt.Sprintf("created_at - ((created_at + 28800) %% %d)", bucket)
+	// 与消费日志列表保持一致：只汇总消费行，补扣独立计数，退款和 Key 调额不参与。
+	base := LOG_DB.WithContext(ctx).Model(&Log{}).Where("type = ? AND created_at >= ? AND created_at < ?", LogTypeConsume, start, end)
+	if scope != "all" {
+		base = base.Where("user_id = ?", owner)
+	}
+	if err := base.Select(bucketExpression + " AS created_at, channel_id, model_name, COALESCE(SUM(quota),0) AS quota, COUNT(*) AS requests, COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, COALESCE(SUM(completion_tokens),0) AS completion_tokens").
+		Group(bucketExpression + ", channel_id, model_name").
+		Order("created_at, channel_id, model_name").
+		Limit(50001).
+		Scan(&result.Items).Error; err != nil {
+		return result, err
+	}
+	if len(result.Items) > 50000 {
+		return result, ErrCostRangeTooLarge
+	}
+	if scope == "all" {
+		if err := DB.WithContext(ctx).Model(&Channel{}).Select("id, name, type, status").Order("id ASC").Scan(&result.Channels).Error; err != nil {
+			return result, err
+		}
+	}
+	if result.Channels == nil {
+		result.Channels = []ManagerChannelInfo{}
+	}
+	if result.Items == nil {
+		result.Items = []ManagerCostBucket{}
+	}
+	return result, nil
+}

@@ -68,6 +68,32 @@ func GetManagerUsageSummary(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
 }
 
+func GetManagerCostBreakdown(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+	var input struct {
+		Start  int64 `json:"start_timestamp"`
+		End    int64 `json:"end_timestamp"`
+		Bucket int   `json:"bucket_seconds"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &input); err != nil {
+		writeTokenUsageError(c, model.ErrTokenUsageInvalid)
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+	result, err := model.ReadManagerCostBreakdown(ctx, c.GetInt("id"), c.GetInt("role"), input.Start, input.End, input.Bucket, time.Now())
+	if errors.Is(err, model.ErrCostRangeTooLarge) {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"success": false, "code": "cost_range_too_large"})
+		return
+	}
+	if err != nil {
+		writeTokenUsageError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
+}
+
 func getTokenUsageHistory(c *gin.Context, id int) (any, error) {
 	page, pageSize := 1, 20
 	var err error

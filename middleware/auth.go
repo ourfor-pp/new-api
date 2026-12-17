@@ -299,9 +299,16 @@ func enforceAccessTokenRoute(c *gin.Context, lookup *accessTokenLookup, abort bo
 	case !declared:
 		common.SysError(common.LogText("access token route is not declared: %s", key))
 		code, reason, message = "ACCESS_TOKEN_ROUTE_UNDECLARED", "route_undeclared", common.NewMessage("Unauthorized, insufficient privileges")
-	case rule.kind == accessTokenRuleAny, service.AccessTokenScopeGranted(lookup.token.GetScopes(), rule.scope):
+	case rule.kind == accessTokenRuleAny:
 		return true
 	default:
+		scopes := lookup.token.GetScopes()
+		if service.AccessTokenScopeGranted(scopes, rule.scope) {
+			if rule.additionalScope == "" || service.AccessTokenScopeGranted(scopes, rule.additionalScope) {
+				return true
+			}
+			rule.scope = rule.additionalScope
+		}
 		code, reason, message = "ACCESS_TOKEN_SCOPE_DENIED", "scope_denied", common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": rule.scope})
 		if abort {
 			setAccessTokenAuditParam(c, "required_scope", rule.scope)

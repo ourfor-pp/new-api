@@ -498,6 +498,22 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 		})
 	}
 
+	usage, _ := createMiddlewareScopedToken(t, admin.Id, 0, "token_usage:read")
+	both, _ := createMiddlewareScopedToken(t, admin.Id, 0, "token_usage:read", "channel:read")
+	router.POST("/api/token/cost-breakdown", UserAuth(), RequirePermission(authz.TokenUsageRead), RequirePermission(authz.ChannelRead), ok)
+	for _, tc := range []struct {
+		token  string
+		status int
+	}{
+		{usage, http.StatusForbidden}, {channel, http.StatusForbidden}, {both, http.StatusOK}, {legacy, http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/token/cost-breakdown", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		assert.Equal(t, tc.status, w.Code, w.Body.String())
+	}
+
 	// The token grant never widens the account: revoking the Casbin permission
 	// rejects a token that still carries the scope.
 	require.NoError(t, authz.SetUserPermissions(admin.Id, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionRead: false}}))

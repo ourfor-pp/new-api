@@ -297,6 +297,7 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.GET("/provisions/:operation_id", controller.GetTokenProvision)
 			tokenRoute.POST("/snapshots", middleware.SearchRateLimit(), middleware.RequirePermission(authz.TokenUsageRead), controller.GetTokenSnapshots)
 			tokenRoute.POST("/usage-summary", middleware.SearchRateLimit(), middleware.RequirePermission(authz.TokenUsageRead), controller.GetManagerUsageSummary)
+			tokenRoute.POST("/cost-breakdown", middleware.SearchRateLimit(), middleware.RequirePermission(authz.TokenUsageRead), middleware.RequirePermission(authz.ChannelRead), controller.GetManagerCostBreakdown)
 			tokenRoute.GET("/", controller.GetAllTokens)
 			tokenRoute.GET("/search", middleware.SearchRateLimit(), controller.SearchTokens)
 			tokenRoute.GET("/auto-groups", controller.GetTokenAutoGroups)

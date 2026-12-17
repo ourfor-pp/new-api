@@ -23,8 +23,9 @@ const (
 )
 
 type accessTokenRouteRule struct {
-	kind  accessTokenRuleKind
-	scope string
+	kind            accessTokenRuleKind
+	scope           string
+	additionalScope string
 }
 
 var (
@@ -230,6 +231,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/token/provisions":                         accessTokenScopeRule("api_key:write"),
 	"GET /api/token/provisions/:operation_id":            accessTokenScopeRule("api_key:read"),
 	"POST /api/token/snapshots":                          accessTokenScopeRule("token_usage:read"),
+	"POST /api/token/cost-breakdown":                     {kind: accessTokenRuleScope, scope: service.AccessTokenScopeOf(authz.TokenUsageRead), additionalScope: service.AccessTokenScopeOf(authz.ChannelRead)},
 	"POST /api/token/usage-summary":                      accessTokenScopeRule("token_usage:read"),
 	"POST /api/token/":                                   accessTokenScopeRule("api_key:write"),
 	"PUT /api/token/":                                    accessTokenScopeRule("api_key:write"),

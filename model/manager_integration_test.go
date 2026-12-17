@@ -58,7 +58,7 @@ func TestManagerIntegrationDatabaseMatrix(t *testing.T) {
 			initCol()
 			t.Cleanup(func() {
 				require.NoError(t, logs.Migrator().DropTable(&Log{}))
-				require.NoError(t, main.Migrator().DropTable(&TokenProvision{}, &Token{}, &User{}))
+				require.NoError(t, main.Migrator().DropTable(&TokenProvision{}, &Token{}, &User{}, &Channel{}))
 				DB, LOG_DB = oldDB, oldLogs
 				common.RedisEnabled = oldRedis
 				common.BatchUpdateEnabled = oldBatch
@@ -66,7 +66,7 @@ func TestManagerIntegrationDatabaseMatrix(t *testing.T) {
 				common.SetDatabaseTypes(oldMainType, oldLogType)
 				initCol()
 			})
-			require.NoError(t, main.AutoMigrate(&User{}, &Token{}))
+			require.NoError(t, main.AutoMigrate(&User{}, &Token{}, &Channel{}))
 			require.NoError(t, logs.AutoMigrate(&Log{}))
 			require.NoError(t, logs.Migrator().DropIndex(&Log{}, "idx_logs_owner_usage"))
 			user := User{Id: 7, Username: "manager-owner", Password: "test-only-not-a-login"}
@@ -196,6 +196,63 @@ func TestManagerIntegrationDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, historical.Id, row.TokenID)
 			}
 			_, err = ReadManagerUsageSummary(ctx, 7, now.Add(-32*24*time.Hour).Unix(), now.Unix(), now.Add(-7*24*time.Hour).Unix(), 3600, now)
+			assert.ErrorIs(t, err, ErrTokenUsageInvalid)
+			ch := Channel{Name: "火山测试渠道", Type: 1, Key: "channel-secret-key", Status: 1}
+			require.NoError(t, main.Create(&ch).Error)
+			require.NoError(t, logs.Create(&Log{UserId: 7, TokenId: historical.Id, ChannelId: ch.Id, ModelName: "deepseek-r1", Type: LogTypeConsume, CreatedAt: now.Unix() - 50, Quota: 150, PromptTokens: 100, CompletionTokens: 50}).Error)
+			require.NoError(t, logs.Create(&Log{UserId: 8, TokenId: foreign.Id, ChannelId: ch.Id, ModelName: "deepseek-r1", Type: LogTypeConsume, CreatedAt: now.Unix() - 40, Quota: 50, PromptTokens: 20, CompletionTokens: 10}).Error)
+			allBreakdown, err := ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, now.Add(-24*time.Hour).Unix(), now.Unix(), 86400, now)
+			require.NoError(t, err)
+			assert.Equal(t, "all", allBreakdown.Scope)
+			require.Len(t, allBreakdown.Channels, 1)
+			assert.Equal(t, ch.Id, allBreakdown.Channels[0].ID)
+			assert.Equal(t, "火山测试渠道", allBreakdown.Channels[0].Name)
+			var foundChannelModel bool
+			for _, item := range allBreakdown.Items {
+				if item.ChannelID == ch.Id && item.ModelName == "deepseek-r1" {
+					foundChannelModel = true
+					assert.EqualValues(t, 200, item.Quota)
+					assert.EqualValues(t, 2, item.Requests)
+					assert.EqualValues(t, 120, item.PromptTokens)
+					assert.EqualValues(t, 60, item.CompletionTokens)
+				}
+			}
+			assert.True(t, foundChannelModel)
+			ownerBreakdown, err := ReadManagerCostBreakdown(ctx, 7, common.RoleCommonUser, now.Add(-24*time.Hour).Unix(), now.Unix(), 86400, now)
+			require.NoError(t, err)
+			assert.Equal(t, "owner", ownerBreakdown.Scope)
+			assert.Empty(t, ownerBreakdown.Channels)
+			assert.Contains(t, ownerBreakdown.Items, ManagerCostBucket{
+				CreatedAt: now.Add(-10 * time.Hour).Unix(), ChannelID: ch.Id, ModelName: "deepseek-r1",
+				Quota: 150, Requests: 1, PromptTokens: 100, CompletionTokens: 50,
+			})
+			midnight := now.Add(-10 * time.Hour).Unix()
+			extra := NewLogOther()
+			extra.SetPublic("task_id", "adjusted")
+			extra.SetPublic("pre_consumed_quota", 100)
+			extra.SetPublic("actual_quota", 140)
+			// 同一个账号的两把 Key，分别补扣、部分退款，另有一笔跨日全退。
+			require.NoError(t, logs.Create(&[]Log{
+				{UserId: 7, TokenId: historical.Id, ChannelId: ch.Id, ModelName: "video", Type: LogTypeConsume, CreatedAt: midnight - 3, Quota: 100},
+				{UserId: 7, TokenId: historical.Id, ChannelId: ch.Id, ModelName: "video", Type: LogTypeConsume, CreatedAt: midnight - 2, Quota: 40, Other: extra.JSONString()},
+				{UserId: 7, TokenId: receipt.TokenID, ChannelId: ch.Id, ModelName: "video", Type: LogTypeConsume, CreatedAt: midnight - 2, Quota: 100},
+				{UserId: 7, TokenId: receipt.TokenID, ChannelId: ch.Id, ModelName: "video", Type: LogTypeRefund, CreatedAt: midnight - 1, Quota: 30},
+				{UserId: 7, TokenId: receipt.TokenID, ChannelId: ch.Id, ModelName: "video", Type: LogTypeConsume, CreatedAt: midnight - 1, Quota: 50},
+				{UserId: 7, TokenId: receipt.TokenID, ChannelId: ch.Id, ModelName: "video", Type: LogTypeRefund, CreatedAt: midnight, Quota: 50},
+				{UserId: 7, TokenId: receipt.TokenID, ChannelId: ch.Id, ModelName: "video", Type: LogTypeConsume, CreatedAt: midnight + 1, Quota: 90},
+			}).Error)
+			consumption, err := ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, midnight-3, midnight+1, 86400, now)
+			require.NoError(t, err)
+			assert.Equal(t, []ManagerCostBucket{
+				{CreatedAt: midnight - 86400, ChannelID: ch.Id, ModelName: "video", Quota: 290, Requests: 4},
+			}, consumption.Items)
+			_, err = ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, now.Add(-32*24*time.Hour).Unix(), now.Unix(), 3600, now)
+			assert.ErrorIs(t, err, ErrTokenUsageInvalid)
+			_, err = ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, now.Add(-367*24*time.Hour).Unix(), now.Unix(), 86400, now)
+			assert.ErrorIs(t, err, ErrTokenUsageInvalid)
+			_, err = ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, now.Add(-24*time.Hour).Unix(), now.Unix()+30, 86400, now)
+			require.NoError(t, err)
+			_, err = ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, now.Add(-24*time.Hour).Unix(), now.Unix()+120, 86400, now)
 			assert.ErrorIs(t, err, ErrTokenUsageInvalid)
 			resetBatchUpdateTestState(t)
 			useUserCacheMiniRedis(t)
