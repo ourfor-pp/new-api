@@ -887,6 +887,11 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 		task.Progress = immediate.Progress
 		if immediate.Status == model.TaskStatusSuccess || immediate.Status == model.TaskStatusFailure {
 			task.FinishTime = time.Now().Unix()
+			// Inline work has already finished by the time InitTask runs.
+			if start := relayInfo.StartTime.Unix(); start > 0 && start <= task.FinishTime {
+				task.SubmitTime = start
+				task.StartTime = start
+			}
 		}
 		if immediate.Status == model.TaskStatusFailure {
 			task.FailReason = immediate.Reason
