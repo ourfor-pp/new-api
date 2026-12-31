@@ -21,6 +21,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/stripe/stripe-go/v81"
+	"github.com/stripe/stripe-go/v81/webhook"
 )
 
 func confirmPaymentComplianceForTest(t *testing.T) {
@@ -57,6 +59,142 @@ func TestStripeWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 
 	setting.StripePriceId = ""
 	require.False(t, isStripeWebhookEnabled())
+}
+
+func TestStripeLegacyCheckoutReconciliation(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+	apiKey, secret, price := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+	originalDB, originalLogs, originalRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	mainDB, logDB, units := common.MainDatabaseType(), common.LogDatabaseType(), common.QuotaPerUnit
+	t.Cleanup(func() {
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = apiKey, secret, price
+		model.DB, model.LOG_DB, common.RedisEnabled = originalDB, originalLogs, originalRedis
+		common.SetDatabaseTypes(mainDB, logDB)
+		common.QuotaPerUnit = units
+	})
+	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "sk_test_local", "whsec_local", "price_local"
+	common.QuotaPerUnit = 100
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.TopUp{}, &model.SubscriptionOrder{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.Log{})
+	common.SetDatabaseTypes(dialect, dialect)
+	model.DB, model.LOG_DB, common.RedisEnabled = db, db, false
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	// A callback already holding the only connection must not borrow another.
+	sqlDB.SetMaxOpenConns(1)
+	user := model.User{Id: 74, Username: "stripe-local", Quota: 100}
+	require.NoError(t, db.Create(&user).Error)
+	plan := model.SubscriptionPlan{Id: 7401, Title: "local", PriceAmount: 9, TotalAmount: 500}
+	t.Cleanup(func() { model.PurgeSubscriptionPlanCache() })
+	walletRef := "ref_" + strings.Repeat("a", 40)
+	subRef := "sub_ref_" + strings.Repeat("b", 40)
+	newKey := stripeTradeNo("cs_test_modern")
+	for _, ref := range []string{walletRef, newKey} {
+		require.NoError(t, db.Create(&model.TopUp{UserId: user.Id, TradeNo: ref, Amount: 10, Money: 12,
+			PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}).Error)
+	}
+	require.NoError(t, db.Create(&model.SubscriptionOrder{UserId: user.Id, PlanId: plan.Id, Money: plan.PriceAmount, TradeNo: subRef,
+		PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}).Error)
+
+	checkout := map[string]any{
+		"id": "cs_test_old", "object": "checkout.session", "mode": "payment", "client_reference_id": walletRef,
+		"payment_status": "paid", "status": "complete", "customer": "cus_local", "amount_total": 950, "currency": "usd",
+	}
+	deliver := func(kind stripe.EventType, session map[string]any, signingSecret string) int {
+		payload, err := common.Marshal(gin.H{"type": kind, "id": "evt_local", "livemode": session["livemode"], "data": gin.H{"object": session}})
+		require.NoError(t, err)
+		signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: payload, Secret: signingSecret})
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", strings.NewReader(string(payload)))
+		ctx.Request.Header.Set("Stripe-Signature", signed.Header)
+		StripeWebhook(ctx)
+		return rec.Code
+	}
+	const completed = stripe.EventTypeCheckoutSessionCompleted
+	const succeeded = stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded
+	const config = "STRIPE_LEGACY_CHECKOUTS"
+	approval := gin.H{"session_key": stripeTradeNo("cs_test_old"), "trade_no": walletRef, "amount_total": 950, "currency": "usd"}
+	t.Setenv(config, "")
+	require.Equal(t, http.StatusServiceUnavailable, deliver(completed, checkout, setting.StripeWebhookSecret))
+	t.Setenv(config, common.GetJsonString([]gin.H{approval, approval}))
+	require.Equal(t, http.StatusServiceUnavailable, deliver(completed, checkout, setting.StripeWebhookSecret))
+	t.Setenv(config, common.GetJsonString([]gin.H{approval}))
+	assert.Equal(t, http.StatusBadRequest, deliver(completed, checkout, "wrong-secret"))
+	for field, bad := range map[string]any{
+		"id": "cs_test_other", "amount_total": 1, "currency": "jpy", "mode": "subscription",
+		"payment_link": "plink_local", "payment_status": "unpaid", "status": "open", "livemode": true,
+	} {
+		session := maps.Clone(checkout)
+		session[field] = bad
+		assert.Equal(t, http.StatusServiceUnavailable, deliver(succeeded, session, setting.StripeWebhookSecret), field)
+	}
+	waiting := maps.Clone(checkout)
+	waiting["payment_status"] = "unpaid"
+	require.Equal(t, http.StatusOK, deliver(completed, waiting, setting.StripeWebhookSecret))
+	require.Equal(t, common.TopUpStatusPending, model.GetTopUpByTradeNo(walletRef).Status)
+
+	// A session already bound by the current checkout flow cannot also settle an old reference.
+	modern := maps.Clone(checkout)
+	modern["id"] = "cs_test_modern"
+	overlap := maps.Clone(approval)
+	overlap["session_key"] = newKey
+	t.Setenv(config, common.GetJsonString([]gin.H{overlap}))
+	require.Equal(t, http.StatusOK, deliver(completed, modern, setting.StripeWebhookSecret))
+	require.Equal(t, common.TopUpStatusSuccess, model.GetTopUpByTradeNo(newKey).Status)
+	require.Equal(t, common.TopUpStatusPending, model.GetTopUpByTradeNo(walletRef).Status)
+	require.Equal(t, http.StatusOK, deliver(completed, modern, setting.StripeWebhookSecret))
+	require.Equal(t, common.TopUpStatusPending, model.GetTopUpByTradeNo(walletRef).Status)
+
+	t.Setenv(config, common.GetJsonString([]gin.H{approval}))
+	require.Equal(t, http.StatusOK, deliver(succeeded, checkout, setting.StripeWebhookSecret))
+	t.Setenv(config, "")
+	require.Equal(t, http.StatusOK, deliver(completed, checkout, setting.StripeWebhookSecret))
+	assert.Equal(t, common.TopUpStatusSuccess, model.GetTopUpByTradeNo(walletRef).Status)
+	balance, err := model.GetUserQuota(user.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 2500, balance)
+
+	checkout["id"], checkout["mode"], checkout["client_reference_id"], checkout["amount_total"] = "cs_test_plan", "subscription", subRef, 900
+	require.Equal(t, http.StatusServiceUnavailable, deliver(completed, checkout, setting.StripeWebhookSecret))
+	require.Equal(t, common.TopUpStatusPending, model.GetSubscriptionOrderByTradeNo(subRef).Status)
+	planApproval := gin.H{"session_key": stripeTradeNo("cs_test_plan"), "trade_no": subRef, "amount_total": 900, "currency": "usd"}
+	t.Setenv(config, common.GetJsonString([]gin.H{approval, planApproval}))
+	// The plan is missing. Retry the same signed event after restoring it.
+	require.Equal(t, http.StatusServiceUnavailable, deliver(completed, checkout, setting.StripeWebhookSecret))
+	require.Equal(t, common.TopUpStatusPending, model.GetSubscriptionOrderByTradeNo(subRef).Status)
+	require.NoError(t, db.Create(&plan).Error)
+	require.Equal(t, http.StatusOK, deliver(completed, checkout, setting.StripeWebhookSecret))
+	require.Equal(t, http.StatusOK, deliver(succeeded, checkout, setting.StripeWebhookSecret))
+	assert.Equal(t, common.TopUpStatusSuccess, model.GetSubscriptionOrderByTradeNo(subRef).Status)
+	var count int64
+	require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ? AND plan_id = ?", user.Id, plan.Id).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+
+	// Negative events need the same approval, and never grant quota or a subscription.
+	failed := *model.GetSubscriptionOrderByTradeNo(subRef)
+	failed.Id, failed.TradeNo, failed.Status = 0, "sub_ref_"+strings.Repeat("c", 40), common.TopUpStatusPending
+	require.NoError(t, failed.Insert())
+	checkout["id"], checkout["client_reference_id"], checkout["payment_status"] = "cs_test_failed", failed.TradeNo, "unpaid"
+	require.Equal(t, http.StatusServiceUnavailable, deliver(stripe.EventTypeCheckoutSessionAsyncPaymentFailed, checkout, setting.StripeWebhookSecret))
+	require.Equal(t, common.TopUpStatusPending, model.GetSubscriptionOrderByTradeNo(failed.TradeNo).Status)
+	planApproval["session_key"], planApproval["trade_no"] = stripeTradeNo("cs_test_failed"), failed.TradeNo
+	t.Setenv(config, common.GetJsonString([]gin.H{planApproval}))
+	require.Equal(t, http.StatusOK, deliver(stripe.EventTypeCheckoutSessionAsyncPaymentFailed, checkout, setting.StripeWebhookSecret))
+	t.Setenv(config, "")
+	require.Equal(t, http.StatusOK, deliver(stripe.EventTypeCheckoutSessionAsyncPaymentFailed, checkout, setting.StripeWebhookSecret))
+	assert.Equal(t, common.TopUpStatusFailed, model.GetSubscriptionOrderByTradeNo(failed.TradeNo).Status)
+
+	expired := *model.GetTopUpByTradeNo(walletRef)
+	expired.Id, expired.TradeNo, expired.Status = 0, "ref_"+strings.Repeat("d", 40), common.TopUpStatusPending
+	require.NoError(t, expired.Insert())
+	checkout["id"], checkout["mode"], checkout["client_reference_id"] = "cs_test_expired", "payment", expired.TradeNo
+	checkout["status"], checkout["amount_total"] = "expired", 950
+	approval["session_key"], approval["trade_no"] = stripeTradeNo("cs_test_expired"), expired.TradeNo
+	t.Setenv(config, common.GetJsonString([]gin.H{approval}))
+	require.Equal(t, http.StatusOK, deliver(stripe.EventTypeCheckoutSessionExpired, checkout, setting.StripeWebhookSecret))
+	t.Setenv(config, "")
+	require.Equal(t, http.StatusOK, deliver(stripe.EventTypeCheckoutSessionExpired, checkout, setting.StripeWebhookSecret))
+	assert.Equal(t, common.TopUpStatusExpired, model.GetTopUpByTradeNo(expired.TradeNo).Status)
 }
 
 func TestCreemWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
