@@ -232,7 +232,7 @@ export const meta = {
     en: "Alibaba Cloud Bailian image and video generation (Wan, Qwen-Image, Z-Image)",
     zh: "阿里云百炼图片与视频生成（万相、千问图像、Z-Image）",
   },
-  version: "1.5.1",
+  version: "1.5.2",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
@@ -866,6 +866,7 @@ function videoAction(req) {
       trimmed(source.img_url) ||
       trimmed(source.image_url) ||
       trimmed(source.first_frame_url) ||
+      trimmed(source.last_frame_url) ||
       (Array.isArray(source.media) && source.media.length)
     )
       return "image_to_video";
