@@ -679,6 +679,7 @@
     "Applied changes": "Modifications appliquées",
     "Applied upstream model changes to {{count}} channels": "Modifications des modèles en amont appliquées à {{count}} canaux",
     "Applied upstream model changes to channel (ID: {{id}})": "Modifications des modèles en amont appliquées au canal (ID : {{id}})",
+    "Applies only to supported streaming endpoints when the upstream ends the stream without sending any data events. Events containing only role or usage data still count.": "Sur les points de terminaison compatibles, les frais ne sont annulés que si le serveur amont ferme le flux sans envoyer d’événement de données. Un événement limité au rôle ou à la consommation compte aussi.",
     "Applies to": "S'applique à",
     "Applies to custom completion endpoints. JSON map of model → ratio.": "S'applique aux points de terminaison de complétion personnalisés. Mappage JSON de modèle → ratio.",
     "Apply": "Appliquer",

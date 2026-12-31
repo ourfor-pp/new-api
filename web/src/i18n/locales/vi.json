@@ -679,6 +679,7 @@
     "Applied changes": "Thay đổi đã áp dụng",
     "Applied upstream model changes to {{count}} channels": "Đã áp dụng thay đổi mô hình thượng nguồn cho {{count}} kênh",
     "Applied upstream model changes to channel (ID: {{id}})": "Đã áp dụng thay đổi mô hình thượng nguồn cho kênh (ID: {{id}})",
+    "Applies only to supported streaming endpoints when the upstream ends the stream without sending any data events. Events containing only role or usage data still count.": "Chỉ miễn phí trên các API hỗ trợ khi máy chủ upstream kết thúc luồng mà chưa gửi sự kiện dữ liệu nào. Sự kiện chỉ chứa vai trò hoặc thông tin sử dụng vẫn được tính là sự kiện dữ liệu.",
     "Applies to": "Áp dụng cho",
     "Applies to custom completion endpoints. JSON map of model → ratio.": "Áp dụng cho các điểm cuối hoàn thành tùy chỉnh. Bản đồ JSON của mô hình → tỷ lệ.",
     "Apply": "Áp dụng",

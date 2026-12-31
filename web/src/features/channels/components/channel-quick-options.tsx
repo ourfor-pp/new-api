@@ -118,6 +118,12 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
     )
 
   const options: QuickOption[] = []
+  const noChargeScope = t(
+    'Applies only to supported streaming endpoints when the upstream ends the stream without sending any data events. Events containing only role or usage data still count.'
+  )
+  const noChargeWarning = t(
+    'The upstream may still bill; you cover the loss yourself'
+  )
   if (props.channelType !== CHANNEL_TYPE_TASK_PLUGIN) {
     options.push({
       key: 'passthrough',
@@ -161,9 +167,7 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
     options.push({
       key: 'no-charge-empty-failure',
       label: t("Don't charge failures without output"),
-      description: t(
-        'Users are not charged when the upstream returns nothing. If the upstream still bills, you pay.'
-      ),
+      description: `${noChargeScope} ${noChargeWarning}`,
       checked: noChargeEmptyFailure === true,
       warnWhenOn: true,
       onCheckedChange: (value) => {
@@ -191,10 +195,11 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       }
       desc={
         <div className='text-destructive space-y-1 text-sm font-semibold'>
+          <p>{noChargeScope}</p>
           {/* Repeated on purpose so the risk is not skimmed past. */}
           {[0, 1, 2].map((line) => (
             <p key={line} aria-hidden={line > 0 || undefined}>
-              {t('The upstream may still bill; you cover the loss yourself')}
+              {noChargeWarning}
             </p>
           ))}
         </div>

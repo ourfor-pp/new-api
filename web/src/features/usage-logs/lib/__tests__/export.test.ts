@@ -61,6 +61,7 @@ async function chineseTranslator() {
           User: '用户',
           Channel: '渠道',
           Consume: '消费',
+          'No-output failure': '无输出失败',
           'Top-up': '充值',
           Yes: '是',
           'Recharged {{amount}}': '充值 {{amount}}',
@@ -114,6 +115,31 @@ describe('usage log CSV export', () => {
       '',
     ])
   })
+
+  test.each([
+    { type: 2, quota: 250000, cost: '$0.5' },
+    { type: 5, quota: 0, cost: '$0' },
+  ])(
+    'type $type with no output exports the failure label and preserves the cost',
+    async ({ type, quota, cost }) => {
+      const t = await chineseTranslator()
+      const header = getLogCsvHeader(false, t)
+      const row = getLogCsvRow(
+        {
+          ...consumeLog,
+          type,
+          quota,
+          completion_tokens: 0,
+          other: JSON.stringify({ empty_failure: true }),
+        },
+        false,
+        t
+      )
+
+      expect(row[header.indexOf('Type')]).toBe('无输出失败')
+      expect(row[header.indexOf('Cost')]).toBe(cost)
+    }
+  )
 
   test('cache write cell counts OpenAI 12-hour writes once as part of the total', async () => {
     const t = await chineseTranslator()

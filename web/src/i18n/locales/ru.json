@@ -679,6 +679,7 @@
     "Applied changes": "Применённые изменения",
     "Applied upstream model changes to {{count}} channels": "Изменения вышестоящих моделей применены к {{count}} каналам",
     "Applied upstream model changes to channel (ID: {{id}})": "Изменения вышестоящих моделей применены к каналу (ID: {{id}})",
+    "Applies only to supported streaming endpoints when the upstream ends the stream without sending any data events. Events containing only role or usage data still count.": "На поддерживаемых потоковых эндпоинтах плата отменяется, только если вышестоящий сервер завершил поток без единого события с данными. События, содержащие только роль или сведения о расходе, тоже учитываются.",
     "Applies to": "Применяется к",
     "Applies to custom completion endpoints. JSON map of model → ratio.": "Применяется к пользовательским конечным точкам завершения. JSON-карта модель → коэффициент.",
     "Apply": "Применить",
