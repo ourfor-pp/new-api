@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stripe/stripe-go/v81"
 	"github.com/stripe/stripe-go/v81/webhook"
+	"gorm.io/gorm"
 )
 
 func confirmPaymentComplianceForTest(t *testing.T) {
@@ -61,30 +63,40 @@ func TestStripeWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 	require.False(t, isStripeWebhookEnabled())
 }
 
+func setupStripeOrderDatabase(t *testing.T, connections int) *gorm.DB {
+	t.Helper()
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.TopUp{}, &model.SubscriptionOrder{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.Log{})
+	originalDB, originalLogs, originalRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	mainDB, logDB := common.MainDatabaseType(), common.LogDatabaseType()
+	common.SetDatabaseTypes(dialect, dialect)
+	model.DB, model.LOG_DB, common.RedisEnabled = db, db, false
+	t.Cleanup(func() {
+		assert.NoError(t, model.PurgeSubscriptionPlanCache())
+		model.DB, model.LOG_DB, common.RedisEnabled = originalDB, originalLogs, originalRedis
+		common.SetDatabaseTypes(mainDB, logDB)
+	})
+	require.NoError(t, model.PurgeSubscriptionPlanCache())
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(connections)
+	return db
+}
+
 func TestStripeLegacyCheckoutReconciliation(t *testing.T) {
 	confirmPaymentComplianceForTest(t)
 	apiKey, secret, price := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
-	originalDB, originalLogs, originalRedis := model.DB, model.LOG_DB, common.RedisEnabled
-	mainDB, logDB, units := common.MainDatabaseType(), common.LogDatabaseType(), common.QuotaPerUnit
+	units := common.QuotaPerUnit
 	t.Cleanup(func() {
 		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = apiKey, secret, price
-		model.DB, model.LOG_DB, common.RedisEnabled = originalDB, originalLogs, originalRedis
-		common.SetDatabaseTypes(mainDB, logDB)
 		common.QuotaPerUnit = units
 	})
 	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "sk_test_local", "whsec_local", "price_local"
 	common.QuotaPerUnit = 100
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.TopUp{}, &model.SubscriptionOrder{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.Log{})
-	common.SetDatabaseTypes(dialect, dialect)
-	model.DB, model.LOG_DB, common.RedisEnabled = db, db, false
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
 	// A callback already holding the only connection must not borrow another.
-	sqlDB.SetMaxOpenConns(1)
+	db := setupStripeOrderDatabase(t, 1)
 	user := model.User{Id: 74, Username: "stripe-local", Quota: 100}
 	require.NoError(t, db.Create(&user).Error)
 	plan := model.SubscriptionPlan{Id: 7401, Title: "local", PriceAmount: 9, TotalAmount: 500}
-	t.Cleanup(func() { model.PurgeSubscriptionPlanCache() })
 	walletRef := "ref_" + strings.Repeat("a", 40)
 	subRef := "sub_ref_" + strings.Repeat("b", 40)
 	newKey := stripeTradeNo("cs_test_modern")
@@ -195,6 +207,50 @@ func TestStripeLegacyCheckoutReconciliation(t *testing.T) {
 	t.Setenv(config, "")
 	require.Equal(t, http.StatusOK, deliver(stripe.EventTypeCheckoutSessionExpired, checkout, setting.StripeWebhookSecret))
 	assert.Equal(t, common.TopUpStatusExpired, model.GetTopUpByTradeNo(expired.TradeNo).Status)
+}
+
+func TestStripeSubscriptionPurchaseLimitMySQL(t *testing.T) {
+	if os.Getenv("TEST_MYSQL_DSN") == "" {
+		t.Skip("TEST_MYSQL_DSN is not configured")
+	}
+	t.Setenv("TEST_TASK_DB_DIALECT", "mysql")
+	db := setupStripeOrderDatabase(t, 2)
+	user := model.User{Username: "stripe-limit"}
+	plan := model.SubscriptionPlan{Title: "single purchase", PriceAmount: 9, TotalAmount: 500, MaxPurchasePerUser: 1}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&plan).Error)
+	legacy, current := "sub_ref_"+strings.Repeat("d", 40), stripeTradeNo("cs_test_current")
+	for _, ref := range []string{legacy, current} {
+		require.NoError(t, db.Create(&model.SubscriptionOrder{UserId: user.Id, PlanId: plan.Id, Money: plan.PriceAmount, TradeNo: ref,
+			PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}).Error)
+	}
+	require.NoError(t, db.Exec("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ").Error)
+
+	// Commit a competing order on the second connection just before the
+	// first transaction locks the user. Its purchase count must see that commit
+	// even when the plan cache was cold at the start of the transaction.
+	var competingErr error
+	started := false
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("complete_competing_stripe_order", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*model.User); !ok || started {
+			return
+		}
+		started = true
+		competingErr = model.CompleteSubscriptionOrder(current, "", model.PaymentProviderStripe, "")
+	}))
+	err := model.CompleteSubscriptionOrder(legacy, "", model.PaymentProviderStripe, "")
+	require.True(t, started)
+	require.NoError(t, competingErr)
+	assert.EqualError(t, err, "Purchase limit for this plan has been reached")
+	completed := model.GetSubscriptionOrderByTradeNo(current)
+	pending := model.GetSubscriptionOrderByTradeNo(legacy)
+	require.NotNil(t, completed)
+	require.NotNil(t, pending)
+	assert.Equal(t, common.TopUpStatusSuccess, completed.Status)
+	assert.Equal(t, common.TopUpStatusPending, pending.Status)
+	count, err := model.CountUserSubscriptionsByPlan(user.Id, plan.Id)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count)
 }
 
 func TestCreemWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
