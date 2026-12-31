@@ -95,7 +95,7 @@ func (s *BillingSession) PrepareFailedTaskRefund(task *model.Task) {
 		task.PrivateData.TokenId = 0
 	}
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {
-		task.PrivateData.BillingContext.SubscriptionResetTime = sub.lastResetTime
+		task.PrivateData.BillingContext.SubscriptionResetVersion = sub.quotaResetVersion
 		task.PrivateData.BillingContext.SubscriptionRequestID = sub.requestId
 	}
 }

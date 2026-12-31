@@ -687,11 +687,11 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 }
 
 func TestImmediateTaskSettlementRecoversRolledBackRefund(t *testing.T) {
-	for _, scenario := range []string{"wallet_only", "subscription_only", "subscription_reset"} {
+	for _, scenario := range []string{"wallet_only", "subscription_only", "subscription_reset", "manual_reset", "subscription_deleted"} {
 		t.Run(scenario, func(t *testing.T) {
-			pref := scenario
-			if scenario == "subscription_reset" {
-				pref = "subscription_only"
+			pref := "subscription_only"
+			if scenario == "wallet_only" {
+				pref = scenario
 			}
 			db := setupTaskBillingDatabase(t)
 			user := model.User{Username: "held", AffCode: "held", Quota: 1000, Status: common.UserStatusEnabled}
@@ -702,6 +702,9 @@ func TestImmediateTaskSettlementRecoversRolledBackRefund(t *testing.T) {
 			if pref == "subscription_only" {
 				plan := model.SubscriptionPlan{Title: "test", DurationUnit: model.SubscriptionDurationDay, DurationValue: 1,
 					TotalAmount: 1000, QuotaResetPeriod: model.SubscriptionResetNever, Enabled: true}
+				if scenario == "subscription_reset" {
+					plan.QuotaResetPeriod = model.SubscriptionResetDaily
+				}
 				require.NoError(t, db.Create(&plan).Error)
 				now := model.GetDBTimestamp()
 				sub = model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 1000, AmountUsed: 20,
@@ -744,16 +747,32 @@ func TestImmediateTaskSettlementRecoversRolledBackRefund(t *testing.T) {
 			}
 
 			wantUsed := int64(20)
-			if scenario == "subscription_reset" {
+			switch scenario {
+			case "subscription_reset":
+				now := model.GetDBTimestamp()
+				require.NoError(t, db.Model(&sub).Updates(map[string]any{"last_reset_time": now - 86400, "next_reset_time": now - 1}).Error)
+				n, err := model.ResetDueSubscriptions(10)
+				require.NoError(t, err)
+				require.Equal(t, 1, n)
+			case "manual_reset":
+				_, err := model.AdminResetUserSubscriptionsByPlan(user.Id, sub.PlanId, false)
+				require.NoError(t, err)
+			case "subscription_deleted":
+				_, err := model.AdminDeleteUserSubscription(sub.Id)
+				require.NoError(t, err)
+			}
+			if scenario == "manual_reset" || scenario == "subscription_reset" {
 				wantUsed = 45
-				require.NoError(t, db.Model(&sub).Updates(map[string]any{"last_reset_time": model.GetDBTimestamp(), "amount_used": wantUsed}).Error)
+				require.NoError(t, model.PostConsumeUserSubscriptionDelta(sub.Id, wantUsed))
 			}
 
 			// Poll using only persisted state, then replay a concurrent stale copy.
 			oldFactory := service.GetTaskAdaptorFunc
 			service.GetTaskAdaptorFunc = func(constant.TaskPlatform) service.TaskPollingAdaptor { return nil }
 			t.Cleanup(func() { service.GetTaskAdaptorFunc = oldFactory })
+			require.True(t, (asyncTaskPollHandler{}).Enabled())
 			service.RunTaskPollingOnce(t.Context(), nil)
+			assert.False(t, (asyncTaskPollHandler{}).Enabled())
 			var done model.Task
 			require.NoError(t, db.First(&done, held.ID).Error)
 			require.False(t, done.RefundPending)
@@ -768,8 +787,12 @@ func TestImmediateTaskSettlementRecoversRolledBackRefund(t *testing.T) {
 			assert.Equal(t, 1000, user.Quota)
 			assert.Zero(t, user.UsedQuota)
 			if sub.Id != 0 {
-				require.NoError(t, db.First(&sub, sub.Id).Error)
-				assert.Equal(t, wantUsed, sub.AmountUsed)
+				if scenario == "subscription_deleted" {
+					require.ErrorIs(t, db.First(&sub, sub.Id).Error, gorm.ErrRecordNotFound)
+				} else {
+					require.NoError(t, db.First(&sub, sub.Id).Error)
+					assert.Equal(t, wantUsed, sub.AmountUsed)
+				}
 				var record model.SubscriptionPreConsumeRecord
 				require.NoError(t, db.Where("request_id = ?", info.RequestId).First(&record).Error)
 				assert.Equal(t, "refunded", record.Status)

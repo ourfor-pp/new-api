@@ -194,15 +194,15 @@ type TaskPluginAuthorSnapshot struct {
 
 // TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
 type TaskBillingContext struct {
-	SubscriptionResetTime int64                        `json:"subscription_reset_time,omitempty"`
-	SubscriptionRequestID string                       `json:"subscription_request_id,omitempty"`
-	ModelPrice            float64                      `json:"model_price,omitempty"`       // 模型单价
-	GroupRatio            float64                      `json:"group_ratio,omitempty"`       // 分组倍率
-	ModelRatio            float64                      `json:"model_ratio,omitempty"`       // 模型倍率
-	OtherRatios           map[string]float64           `json:"other_ratios,omitempty"`      // 附加倍率（时长、分辨率等）
-	OriginModelName       string                       `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
-	PerCallBilling        bool                         `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
-	TieredSnapshot        *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
+	SubscriptionResetVersion int64                        `json:"subscription_reset_version,omitempty"`
+	SubscriptionRequestID    string                       `json:"subscription_request_id,omitempty"`
+	ModelPrice               float64                      `json:"model_price,omitempty"`       // 模型单价
+	GroupRatio               float64                      `json:"group_ratio,omitempty"`       // 分组倍率
+	ModelRatio               float64                      `json:"model_ratio,omitempty"`       // 模型倍率
+	OtherRatios              map[string]float64           `json:"other_ratios,omitempty"`      // 附加倍率（时长、分辨率等）
+	OriginModelName          string                       `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
+	PerCallBilling           bool                         `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
+	TieredSnapshot           *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
 }
 
 // ResultRetrievable reports whether retrieval surfaces (native query routes,
@@ -470,14 +470,23 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 	return tasks
 }
 
-// HasUnfinishedSyncTasks reports whether at least one async (Suno/video) task is
-// still in progress. It is a cheap existence check (LIMIT 1) used to decide
-// whether the async_task_poll system task needs to run; when no task is pending
-// the scheduler skips creating a row entirely.
+// HasUnfinishedSyncTasks reports whether any async task still needs provider
+// polling. Pending refunds on terminal tasks are scheduled separately.
 func HasUnfinishedSyncTasks() bool {
 	var id int64
 	err := DB.Model(&Task{}).
 		Scopes(unfinishedTasks).
+		Limit(1).
+		Pluck("id", &id).Error
+	return err == nil && id != 0
+}
+
+// HasPendingTaskRefunds includes only failed submissions awaiting settlement.
+// They must never return to provider polling or timeout processing.
+func HasPendingTaskRefunds() bool {
+	var id int64
+	err := DB.Model(&Task{}).
+		Where("refund_pending = ? AND status = ?", true, TaskStatusFailure).
 		Limit(1).
 		Pluck("id", &id).Error
 	return err == nil && id != 0

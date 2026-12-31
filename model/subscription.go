@@ -291,6 +291,8 @@ type UserSubscription struct {
 
 	CreatedAt int64 `json:"created_at" gorm:"bigint"`
 	UpdatedAt int64 `json:"updated_at" gorm:"bigint"`
+	// Manual resets do not necessarily change the scheduled reset timestamp.
+	QuotaResetVersion int64 `json:"-" gorm:"type:bigint;default:0"`
 }
 
 func (s *UserSubscription) BeforeCreate(tx *gorm.DB) error {
@@ -1033,6 +1035,7 @@ func resetUserSubscriptionTx(tx *gorm.DB, sub *UserSubscription, plan *Subscript
 		return errors.New("invalid reset args")
 	}
 	sub.AmountUsed = 0
+	sub.QuotaResetVersion++
 	if advanceResetTime {
 		nextReset := calcNextResetTime(time.Unix(now, 0), plan, sub.EndTime)
 		sub.NextResetTime = nextReset
@@ -1148,7 +1151,7 @@ func AdminResetPlanSubscriptions(planId int, advanceResetTime bool) (*Subscripti
 }
 
 type SubscriptionPreConsumeResult struct {
-	LastResetTime      int64
+	QuotaResetVersion  int64
 	UserSubscriptionId int
 	PreConsumed        int64
 	AmountTotal        int64
@@ -1309,6 +1312,7 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 		return nil
 	}
 	sub.AmountUsed = 0
+	sub.QuotaResetVersion++
 	sub.LastResetTime = base.Unix()
 	sub.NextResetTime = next
 	return tx.Save(sub).Error
@@ -1348,7 +1352,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			returnValue.AmountTotal = sub.AmountTotal
 			returnValue.AmountUsedBefore = sub.AmountUsed
 			returnValue.AmountUsedAfter = sub.AmountUsed
-			returnValue.LastResetTime = sub.LastResetTime
+			returnValue.QuotaResetVersion = sub.QuotaResetVersion
 			return nil
 		}
 
@@ -1396,7 +1400,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 					returnValue.AmountTotal = sub.AmountTotal
 					returnValue.AmountUsedBefore = sub.AmountUsed
 					returnValue.AmountUsedAfter = sub.AmountUsed
-					returnValue.LastResetTime = sub.LastResetTime
+					returnValue.QuotaResetVersion = sub.QuotaResetVersion
 					return nil
 				}
 				return err
@@ -1410,7 +1414,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			returnValue.AmountTotal = sub.AmountTotal
 			returnValue.AmountUsedBefore = usedBefore
 			returnValue.AmountUsedAfter = sub.AmountUsed
-			returnValue.LastResetTime = sub.LastResetTime
+			returnValue.QuotaResetVersion = sub.QuotaResetVersion
 			return nil
 		}
 		return fmt.Errorf("subscription quota insufficient, need=%d", amount)

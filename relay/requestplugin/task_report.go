@@ -171,6 +171,11 @@ func ReportTask(task *model.Task) {
 	if token.ID > 0 {
 		call.Token = &jsplugin.TransformToken{ID: token.ID, Name: token.Name}
 	}
+	quota := task.Quota
+	if task.RefundPending {
+		// An immediate failure holds a reservation for recovery, not a charge.
+		quota = 0
+	}
 	job := &reportJob{
 		targets:  targets,
 		tctx:     call,
@@ -184,7 +189,7 @@ func ReportTask(task *model.Task) {
 			DurationMs:     time.Now().UnixMilli() - stored.StartedAt,
 			Request:        reportRequest{Body: stored.Request, Media: stored.Media},
 			Task:           &reportTask{ID: task.TaskID, Status: string(task.Status), FinishedAt: task.FinishTime * 1000},
-			Cost:           reportCost{Quota: task.Quota, USD: float64(task.Quota) / common.QuotaPerUnit},
+			Cost:           reportCost{Quota: quota, USD: float64(quota) / common.QuotaPerUnit},
 			RequestPlugins: stored.Record,
 		},
 	}

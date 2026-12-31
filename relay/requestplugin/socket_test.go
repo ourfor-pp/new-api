@@ -417,6 +417,15 @@ func TestTaskReport(t *testing.T) {
 	assert.Equal(t, "patched", gjson.Get(got.Get("requestPlugins").Raw, "0.changes.0.path").Str)
 	assert.Empty(t, received, "no report at submit")
 
+	// A failed submit may still be waiting for a reservation to be released.
+	failed := *task
+	failed.TaskID, failed.Status, failed.RefundPending = "task_2", model.TaskStatusFailure, true
+	failed.Data, failed.PrivateData.ResultURL = nil, ""
+	ReportTask(&failed)
+	report := gjson.Parse(receive(t, received).Body).Get("record")
+	assert.Equal(t, "FAILURE", report.Get("task.status").Str)
+	assert.JSONEq(t, `{"quota":0,"usd":0}`, report.Get("cost").Raw)
+
 	// A task no instance may report costs nothing.
 	task.PrivateData.RequestPlugins = nil
 	assert.Zero(t, testing.AllocsPerRun(100, func() { ReportTask(task) }))

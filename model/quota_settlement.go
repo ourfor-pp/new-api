@@ -280,10 +280,16 @@ func RefundPendingTask(task *Task) error {
 			// A reset has already removed the old reservation. Do not credit
 			// it against usage in a later period, but still restore the token.
 			var sub UserSubscription
-			if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", task.PrivateData.SubscriptionId, task.UserId).Take(&sub).Error; err != nil {
+			err = lockForUpdate(tx).Where("id = ? AND user_id = ?", task.PrivateData.SubscriptionId, task.UserId).Take(&sub).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// The administrator removed the subscription. Its reservation
+				// is gone too, but the token still needs its credit.
+				return nil
+			}
+			if err != nil {
 				return err
 			}
-			if sub.LastResetTime != billing.SubscriptionResetTime {
+			if sub.QuotaResetVersion != billing.SubscriptionResetVersion {
 				return nil
 			}
 			return tx.Model(&sub).Update("amount_used", max(0, sub.AmountUsed+delta)).Error
