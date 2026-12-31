@@ -1,0 +1,140 @@
+SXH 模型价格快照与拟调整方案（待确认，未执行）
+采集时间：2026-10-20T17:35:08.272653+08:00
+生产版本：local/new-api:1.0.0-rc.45-sxh.1-c8e1bdbf0
+
+一、口径与范围
+1. 所有价格数字按人民币1:1记账，即使面板显示美元符号也不做汇率换算。
+2. 当前分组：default=2，vip=1.5，svip=20。拟仅由用户把default改为1.5；本轮不修改任何生产价格或分组。
+3. 共10个sxh模型。9个旧模型按当前价格乘4/3，保持default最终收费不变；这只是依据现配置还原，不等同于重新核验每家上游最新刊例价。
+4. 不迁移计费模式。按次只改ModelPrice；按Token只改ModelRatio，输出/缓存/音频相对倍率保持。
+5. 视频此前未做0.75补偿，不能直接套用乘4/3。下文单独列为待确认方案。
+
+二、价格对照
+模型 / 项目 | 单位 | 当前基础价 | 拟基础价 | 当前default实收(×2) | 拟default实收(×1.5)
+sxh-asr | 每百万计费单位 | 15 | 20 | 30 | 30
+sxh-chat | 每百万计费单位 | 1.5 | 2 | 3 | 3
+sxh-chat / 输出 | 每百万对应计费单位 | 6 | 8 | 12 | 12
+sxh-chat / 缓存读取 | 每百万对应计费单位 | 0.03 | 0.04 | 0.06 | 0.06
+sxh-chat-mini | 每百万计费单位 | 1 | 1.333333333333 | 2 | 2
+sxh-chat-mini / 输出 | 每百万对应计费单位 | 2 | 2.666666666667 | 4 | 4
+sxh-chat-mini / 缓存读取 | 每百万对应计费单位 | 0.02 | 0.026666666667 | 0.04 | 0.04
+sxh-chat-pro | 每百万计费单位 | 6.75 | 9 | 13.5 | 13.5
+sxh-chat-pro / 输出 | 每百万对应计费单位 | 20.25 | 27 | 40.5 | 40.5
+sxh-chat-pro / 缓存读取 | 每百万对应计费单位 | 0.224999999998 | 0.299999999997 | 0.449999999996 | 0.449999999996
+sxh-image | 每次／图 | 0.12 | 0.16 | 0.24 | 0.24
+sxh-image-alternate-1 | 每次／图 | 0.12 | 0.16 | 0.24 | 0.24
+sxh-image-alternate-2 | 每次／图 | 0.12 | 0.16 | 0.24 | 0.24
+sxh-tts | 每百万计费单位 | 500 | 666.666666666667 | 1000 | 1000
+sxh-vision | 每百万计费单位 | 2.5 | 3.333333333333 | 5 | 5
+sxh-vision / 输出 | 每百万对应计费单位 | 15 | 20 | 30 | 30
+sxh-vision / 缓存读取 | 每百万对应计费单位 | 0.5 | 0.666666666667 | 1 | 1
+sxh-vision / 音频输入 | 每百万对应计费单位 | 24 | 32 | 48 | 48
+sxh-vision / 音频输出（默认相对倍率1） | 每百万对应计费单位 | 24 | 32 | 48 | 48
+
+注：表中每百万计费单位为管理面板对应的价格口径。普通文本按tokens；TTS按上游text_words/成功后的字符回退；ASR每分钟换算1000单位。
+- sxh-tts：当前基础5/万字符 → 拟6.666666666667/万字符；default实收均为10/万字符。
+- sxh-asr：当前基础0.015/分钟 → 拟0.02/分钟；default实收均为0.03/分钟。
+- sxh-vision音频输入：24/百万音频单位 → 32；default实收均为48。当前主要路由为火山视觉，音频价格的实际使用取决于对应入口与上游用量。
+- sxh-vision音频输出：生产定价预览返回24/百万音频单位，AudioCompletionRatio未显式配置、沿用默认1；拟随基础价变为32，不新增音频输出倍率覆盖。
+- 缓存写入：这些模型的生产定价预览均返回cache_write_mode=none，未单独配置写入价；不把通用CreateCacheRatio默认1.25当成已启用的收费项目。
+- 图像输入：文本/视觉模型未显式覆盖ImageRatio，沿用默认1；不新增独立图像输入价格，具体图片计量沿用当前请求与上游usage路径。
+- sxh-tts/sxh-asr仅按输入计费单位计价，不把通用CompletionRatio=1展示成它们已启用的输出收费。
+- 未配置的其他音频、缓存写入、图像倍率均不新增覆盖；本轮不是新增收费项目。
+- 图片为现有按次定价0.12→0.16；普通单图请求实收均0.24。多图/其他请求倍率沿用现有逻辑，本轮不改变。
+- 小数采用足够精度保存（例如2/3）；浮点存储与逐笔quota取整可能导致极小尾差，不保证所有边界输入逐笔完全相等。
+
+三、实际配置字段变更
+sxh-asr：ModelRatio 7.5 → 10
+sxh-chat：ModelRatio 0.75 → 1
+sxh-chat / 输出：CompletionRatio（保持） 4 → 4
+sxh-chat / 缓存读取：CacheRatio（保持） 0.02 → 0.02
+sxh-chat-mini：ModelRatio 0.5 → 0.666666666667
+sxh-chat-mini / 输出：CompletionRatio（保持） 2 → 2
+sxh-chat-mini / 缓存读取：CacheRatio（保持） 0.02 → 0.02
+sxh-chat-pro：ModelRatio 3.375 → 4.5
+sxh-chat-pro / 输出：CompletionRatio（保持） 3 → 3
+sxh-chat-pro / 缓存读取：CacheRatio（保持） 0.033333333333 → 0.033333333333
+sxh-image：ModelPrice 0.12 → 0.16
+sxh-image-alternate-1：ModelPrice 0.12 → 0.16
+sxh-image-alternate-2：ModelPrice 0.12 → 0.16
+sxh-tts：ModelRatio 250 → 333.333333333333
+sxh-vision：ModelRatio 1.25 → 1.666666666667
+sxh-vision / 输出：CompletionRatio（保持） 6 → 6
+sxh-vision / 缓存读取：CacheRatio（保持） 0.2 → 0.2
+sxh-vision / 音频输入：AudioRatio（保持） 9.6 → 9.6
+sxh-vision / 音频输出：AudioCompletionRatio未配置，默认1保持，不新增字段
+
+四、sxh-video（单独确认）
+当前映射：sxh-video → MiniMax-H3，秘塔插件minimax-meta，渠道21。
+价格实际保存在minimax-meta::MiniMax-H3；sxh-video独立价格为空，运行时回退到此插件价格。
+已知rc.45别名定价校验会错选Hailuo，独立价格保存失败；本方案不修改代码、不强行保存无效别名价格。
+建议保持秘塔基础价格不变，让视频实际倍率也从2降至1.5；以下均不含未列出的项目：
+项目 | 基础价不变 | 当前default实收 | 拟default实收
+480p输出/参考视频（每秒） | 0.06 | 0.12 | 0.09
+768P输出/参考视频（每秒） | 0.09 | 0.18 | 0.135
+2K输出/参考视频（每秒） | 0.15 | 0.30 | 0.225
+超额图片（前5张免费，每张） | 0.05 | 0.10 | 0.075
+提示词优化（开启时，每次） | 0.05 | 0.10 | 0.075
+参考音频素材 | 免费 | 0 | 0
+例：480p四秒、无参考素材、关闭优化：0.48 → 0.36。若要保持视频原实收不变，需要另选视频基础价×4/3，未列入当前执行草稿。
+当前插件支持480p/768P/2K、4~15秒；本方案不扩展1080p/30秒/优先通道。参考视频预扣仍为0秒估计，最终依赖上游usage；参考视频收费尚未实测。
+
+五、分组切换影响与实施顺序
+1. 用户确认本文件后再执行。请不要提前改分组，否则9个旧模型在价格补偿前会短暂少收25%。
+2. 先约定切换时点，用户改default为1.5后立即通知；助手刷新快照，确认倍率、配置版本、映射未变，再以一次带expected_version的定价PATCH提交9个模型。两个操作不是原子操作，应缩短间隔。
+3. 若只把旧模型价格先改高而分组仍为2，间隔期会多收约33.33%；因此不提前执行。
+4. 有效分组倍率不变的vip/svip，若使用同一批模型，会因基础价上调而多收约33.33%。当前所查启用的sxh渠道都在default；停用渠道12挂在svip，未来启用前须重新评估。
+5. default倍率下降会使同组未调价的非sxh模型实收下降25%。本次不擅自修改这些模型：
+   渠道2：gpt-image-2
+   渠道5：gpt-image-2
+   渠道6：deepseek-v4-flash, deepseek-v4-pro
+   渠道8：doubao-seed-2-0-lite-260215, doubao-seed-2-0-pro-260215, doubao-seed-2-0-mini-260215, doubao-seedream-5-0-260128, doubao-seed-2-0-mini-260428, doubao-seed-2-1-turbo-260628
+   渠道10：mimo-v2.5, mimo-v2.5-pro
+   渠道16：gpt-image-2
+   渠道17：doubao-seed-tts-2.0
+   渠道21：MiniMax-H3
+6. 不追溯修改历史消费记录；已经预扣并冻结价格的异步任务应按原快照完成。
+7. 切换前再次读取分组倍率、模型配置版本；用户继续编辑或配置版本冲突时停止覆盖，重新核对。
+
+六、当前映射（只读快照，含停用渠道）
+渠道1 [停用] 分组=default；{"sxh-vision": "gpt-5.4"}
+渠道2 [启用] 分组=default；{"sxh-image-alternate-1": "gpt-image-2", "sxh-image-alternate-2": "gpt-image-2"}
+渠道3 [停用] 分组=default；{"sxh-chat": "deepseek-v4-flash", "sxh-chat-pro": "deepseek-v4-pro"}
+渠道4 [停用] 分组=default；{"sxh-vision": "doubao-seed-2-0-pro-260215"}
+渠道5 [启用] 分组=default；{"sxh-image": "gpt-image-2"}
+渠道6 [启用] 分组=default；{"sxh-chat": "deepseek-v4-flash", "sxh-chat-pro": "deepseek-v4-pro"}
+渠道7 [停用] 分组=default；{"sxh-image": "gpt-image-2"}
+渠道8 [启用] 分组=default；{"sxh-vision": "doubao-seed-2-0-mini-260428"}
+渠道9 [停用] 分组=default；{"sxh-chat-mini": "mimo-v2.5"}
+渠道10 [启用] 分组=default；{"sxh-chat-mini": "mimo-v2.6-flash"}
+渠道11 [停用] 分组=default；{"sxh-chat": "mimo-v2.5", "sxh-chat-pro": "mimo-v2.5-pro"}
+渠道12 [停用] 分组=svip；{"sxh-chat": "claude-sonnet-5", "sxh-chat-pro": "claude-opus-4-8"}
+渠道13 [停用] 分组=default；{"sxh-image": "gpt-image-2-vip"}
+渠道14 [启用] 分组=default；{"sxh-image-alternate-2": "gpt-image-2-pro"}
+渠道15 [停用] 分组=default；{"sxh-image-alternate-1": "gpt-image-2", "sxh-image-alternate-2": "gpt-image-2", "sxh-image": "gpt-image-2"}
+渠道16 [启用] 分组=default；{"sxh-image-alternate-1": "gpt-image-2"}
+渠道17 [启用] 分组=default；{"sxh-tts": "doubao-seed-tts-2.0", "sxh-asr": "volc.seedasr.auc"}
+渠道18 [停用] 分组=default；{"sxh-image": "gpt-image-2"}
+渠道19 [停用] 分组=default；{"sxh-vision": "qwen3.7-flash"}
+渠道20 [停用] 分组=default；{"sxh-image-alternate-1": "qwen-image-3.0"}
+渠道21 [启用] 分组=default；{"sxh-video": "MiniMax-H3"}
+
+七、完整已配置字段（用于核对和回退，未包含密钥）
+sxh-asr：{"ModelRatio": 7.5}
+sxh-chat：{"CacheRatio": 0.02, "CompletionRatio": 4, "ModelRatio": 0.75}
+sxh-chat-mini：{"CacheRatio": 0.02, "CompletionRatio": 2, "ModelRatio": 0.5}
+sxh-chat-pro：{"CacheRatio": 0.033333333333, "CompletionRatio": 3, "ModelRatio": 3.375}
+sxh-image：{"ModelPrice": 0.12}
+sxh-image-alternate-1：{"ModelPrice": 0.12}
+sxh-image-alternate-2：{"ModelPrice": 0.12}
+sxh-tts：{"ModelRatio": 250}
+sxh-video：{}
+sxh-vision：{"AudioRatio": 9.6, "CacheRatio": 0.2, "CompletionRatio": 6, "ModelRatio": 1.25}
+MiniMax-H3秘塔插件当前表达式：u("context_ir_enabled") ? (u("resolution") == "480p" ? tier("480p-ir", 0.05 + u("seconds") * 0.06 + u("input_video_seconds") * 0.06 + u("image_count_after_free") * 0.05) : u("resolution") == "768P" ? tier("768P-ir", 0.05 + u("seconds") * 0.09 + u("input_video_seconds") * 0.09 + u("image_count_after_free") * 0.05) : tier("2K-ir", 0.05 + u("seconds") * 0.15 + u("input_video_seconds") * 0.15 + u("image_count_after_free") * 0.05)) : (u("resolution") == "480p" ? tier("480p", u("seconds") * 0.06 + u("input_video_seconds") * 0.06 + u("image_count_after_free") * 0.05) : u("resolution") == "768P" ? tier("768P", u("seconds") * 0.09 + u("input_video_seconds") * 0.09 + u("image_count_after_free") * 0.05) : tier("2K", u("seconds") * 0.15 + u("input_video_seconds") * 0.15 + u("image_count_after_free") * 0.05))
+
+附件（本地）：
+.tmp/sxh-pricing-plan-20261020/snapshot.json：脱敏生产快照
+.tmp/sxh-pricing-plan-20261020/price-comparison.csv：价格对照表
+.tmp/sxh-pricing-plan-20261020/proposed-pricing-changes.json：9模型拟提交值（DRAFT，尚未批准，不可直接当成已授权操作）
+
+请确认：9个旧模型按本表调整；视频保持秘塔基础价、实际倍率随default降为1.5；其他分组和非sxh模型不额外补偿。

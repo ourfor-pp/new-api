@@ -2,9 +2,15 @@
 
 ## 文档定位
 
-本文记录 SXH Fork 当前 rc.51 运行线的定制能力、维护边界和状态，并保留 rc.45 / rc.22 历史记录。长期编码规则放在根目录 `AGENTS.md`，可执行流程放在 `.agents/skills/`，客户端调用说明放在 `docs/volc-speech-client.md`。
+本文记录 SXH Fork 的生产配置、维护边界和历次发布状态。长期编码规则放在根目录 `AGENTS.md`，可执行流程放在 `.agents/skills/`，客户端调用说明放在 `docs/volc-speech-client.md`。
 
 本文不保存主机地址、密钥、Token、数据库内容或渠道凭据。线上状态会变化，生产事实必须在操作前重新核实。
+
+## 2026-12-21 生产异常日志已开启
+
+北京时间 13:22:50，生产网关沿用 `1.0.0-rc.52-sxh.8-6dd7ddfb5`，在生产 Compose 的 `services.new-api.environment` 中持久化 `ERROR_LOG_ENABLED: "true"`。已核实运行进程环境。切换后观察 15 分钟无异常样本，尚未实证 `type=5` 落库。
+
+后续发布、重建和回滚均须保留该开关。启用前的旧 Compose 可能缺少此项，按[生产异常日志检查清单](../.agents/skills/operate-new-api-production/references/production-runbook.md#生产异常日志)核对。
 
 ## 2026-12-14 联合升级候选 1.0.0-rc.52-sxh.6
 
