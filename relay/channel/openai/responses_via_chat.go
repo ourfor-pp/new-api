@@ -184,6 +184,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if streamErr != nil {
 		return nil, streamErr
 	}
+	if err := helper.EmptyStreamError(c, info); err != nil {
+		return nil, err
+	}
 
 	usage := state.Usage()
 	noUpstreamUsage := usage == nil || usage.TotalTokens == 0

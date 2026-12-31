@@ -16,17 +16,230 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRelayEmptyStreamBillingAndRetry(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	t.Setenv("TEST_TASK_DB_DIALECT", "sqlite")
+	t.Setenv("STATS_QUALITY_ENABLED", "true")
+	previousDB := model.DB
+	initModelListColumnNames(t)
+	model.DB = previousDB
+	global := model_setting.GetGlobalSettings()
+	oldPolicy, oldPassthrough := global.ChatCompletionsToResponsesPolicy, global.PassThroughRequestEnabled
+	oldRetry := common.RetryTimes
+	oldTimeout, oldCount, oldErrors := constant.StreamingTimeout, constant.CountToken, constant.ErrorLogEnabled
+	oldModel, oldGroup := ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupRatio2JSONString()
+	oldTrust := operation_setting.GetQuotaSetting().TrustQuotaUSD
+	t.Cleanup(func() {
+		global.ChatCompletionsToResponsesPolicy, global.PassThroughRequestEnabled = oldPolicy, oldPassthrough
+		common.RetryTimes = oldRetry
+		constant.StreamingTimeout, constant.CountToken, constant.ErrorLogEnabled = oldTimeout, oldCount, oldErrors
+		operation_setting.GetQuotaSetting().TrustQuotaUSD = oldTrust
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModel))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroup))
+	})
+	global.PassThroughRequestEnabled = false
+	constant.StreamingTimeout, constant.CountToken, constant.ErrorLogEnabled = 20, true, false
+	operation_setting.GetQuotaSetting().TrustQuotaUSD = 0
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-4o":1}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+	const chatPath = "/v1/chat/completions"
+	const responsesPath = "/v1/responses"
+	const claudePath = "/v1/messages"
+	for _, tc := range []struct {
+		name, path                      string
+		provider                        int
+		convert, waive, retry, buffered bool
+	}{
+		{name: "direct_refund", waive: true},
+		{name: "converted_refund", convert: true, waive: true},
+		{name: "claude_via_responses", path: claudePath, convert: true, waive: true},
+		{name: "buffered_responses", convert: true, waive: true, buffered: true},
+		{name: "native_responses", path: responsesPath, waive: true},
+		{name: "responses_via_claude", path: responsesPath, provider: constant.ChannelTypeAnthropic, waive: true},
+		{name: "responses_via_gemini", path: responsesPath, provider: constant.ChannelTypeGemini, waive: true},
+		{name: "chat_via_claude", provider: constant.ChannelTypeAnthropic, waive: true},
+		{name: "chat_via_gemini", provider: constant.ChannelTypeGemini, waive: true},
+		{name: "direct_charged"},
+		{name: "converted_charged", convert: true},
+		{name: "direct_retry", waive: true, retry: true},
+		{name: "converted_retry", convert: true, waive: true, retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTaskBillingDatabase(t)
+			require.NoError(t, db.AutoMigrate(&model.Ability{}))
+			require.NoError(t, model.MigrateStatsQuality(db))
+			stop := model.StartStatsQuality()
+			t.Cleanup(stop)
+			const initial = 100000
+			user := model.User{
+				Username: "stream-user", Group: "default", Status: common.UserStatusEnabled, Quota: initial,
+				Setting: `{"billing_preference":"wallet_only","quota_warning_enabled":false}`,
+			}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: "streamfixture", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: initial}
+			require.NoError(t, db.Create(&token).Error)
+
+			common.RetryTimes = 0
+			if tc.retry {
+				common.RetryTimes = 1
+			}
+			provider, upstreamPath := tc.provider, chatPath
+			switch provider {
+			case constant.ChannelTypeAnthropic:
+				upstreamPath = claudePath
+			case constant.ChannelTypeGemini:
+				upstreamPath = "/" + model_setting.GetGeminiVersionSetting("gpt-4o") + "/models/gpt-4o:streamGenerateContent"
+			default:
+				provider = constant.ChannelTypeOpenAI
+				if tc.convert || tc.path == responsesPath {
+					upstreamPath = responsesPath
+				}
+			}
+			var calls atomic.Int32
+			var reserved atomic.Int64
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if calls.Add(1) == 1 {
+					assert.Equal(t, upstreamPath, r.URL.Path)
+					var account model.User
+					if assert.NoError(t, db.First(&account, user.Id).Error) {
+						reserved.Store(int64(initial - account.Quota))
+					}
+					if provider == constant.ChannelTypeOpenAI {
+						_, _ = io.WriteString(w, "data: [DONE]\n\n")
+					}
+					return
+				}
+				assert.Equal(t, chatPath, r.URL.Path)
+				_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}`+"\n\ndata: [DONE]\n\n")
+			}))
+			t.Cleanup(upstream.Close)
+			for i := range common.RetryTimes + 1 {
+				ch := model.Channel{
+					Id: i + 1, Name: tc.name + strconv.Itoa(i), Type: provider, Key: "fixture",
+					Status: common.ChannelStatusEnabled, Models: "gpt-4o", Group: "default",
+					Priority: common.GetPointer(int64(2 - i)), BaseURL: &upstream.URL,
+				}
+				ch.SetSetting(dto.ChannelSettings{NoChargeEmptyFailure: tc.waive})
+				require.NoError(t, db.Create(&ch).Error)
+				require.NoError(t, ch.AddAbilities(db))
+			}
+			global.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{Enabled: tc.convert, ChannelIDs: []int{1}, ModelPatterns: []string{"^gpt-4o$"}}
+			path, format := chatPath, types.RelayFormatOpenAI
+			body := `{"model":"gpt-4o","max_tokens":16,"stream":` + strconv.FormatBool(!tc.buffered) + `,"messages":[{"role":"user","content":"a short message for a quota check"}]}`
+			switch tc.path {
+			case claudePath:
+				path, format = claudePath, types.RelayFormatClaude
+			case responsesPath:
+				path, format = responsesPath, types.RelayFormatOpenAIResponses
+				body = `{"model":"gpt-4o","stream":true,"input":"a short message for a quota check"}`
+			}
+			engine := gin.New()
+			engine.POST(path, middleware.TokenAuth(), middleware.Distribute(), func(c *gin.Context) {
+				defer common.CleanupBodyStorage(c)
+				c.Set(common.RequestIdKey, tc.name)
+				Relay(c, format)
+			})
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			stop()
+			require.EqualValues(t, 1+common.RetryTimes, calls.Load(), rec.Body.String())
+			assert.Positive(t, reserved.Load(), "the first upstream request must have an active reservation")
+			if tc.waive && !tc.retry {
+				require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+				assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+				var failure dto.GeneralErrorResponse
+				require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &failure))
+				assert.NotEmpty(t, failure.ToMessage())
+				assert.NotContains(t, rec.Body.String(), "[DONE]")
+				assert.NotContains(t, rec.Body.String(), `"usage"`)
+			} else {
+				require.Equal(t, http.StatusOK, rec.Code)
+				assert.Equal(t, 1, strings.Count(rec.Body.String(), "data: [DONE]"))
+				assert.True(t, strings.HasSuffix(strings.TrimSpace(rec.Body.String()), "data: [DONE]"))
+				assert.NotContains(t, rec.Body.String(), `"error"`)
+				if tc.retry {
+					assert.Contains(t, rec.Body.String(), "recovered")
+					assert.Equal(t, 1, strings.Count(rec.Body.String(), `"usage"`))
+				}
+			}
+			var logs []model.Log
+			require.NoError(t, db.Order("id").Find(&logs).Error)
+			require.Len(t, logs, 1+common.RetryTimes)
+			assert.Contains(t, logs[0].Other, `"empty_failure":true`)
+			if tc.waive {
+				assert.Equal(t, model.LogTypeError, logs[0].Type)
+				assert.Zero(t, logs[0].Quota)
+				assert.Contains(t, logs[0].Other, `"empty_response"`)
+			}
+			charged := 0
+			if !tc.waive || tc.retry {
+				bill := logs[len(logs)-1]
+				assert.Equal(t, model.LogTypeConsume, bill.Type)
+				assert.Positive(t, bill.Quota)
+				assert.Equal(t, 1+common.RetryTimes, bill.ChannelId)
+				if tc.retry {
+					assert.Equal(t, 9, bill.PromptTokens)
+					assert.Equal(t, 2, bill.CompletionTokens)
+					assert.NotContains(t, bill.Other, `"empty_failure"`)
+				} else {
+					assert.EqualValues(t, reserved.Load(), bill.Quota)
+					assert.Equal(t, bill.PromptTokens, bill.Quota)
+					assert.Zero(t, bill.CompletionTokens)
+				}
+				charged = bill.Quota
+			}
+			// A terminal failure returns its reservation asynchronously.
+			require.EventuallyWithT(t, func(check *assert.CollectT) {
+				var account model.User
+				var current model.Token
+				require.NoError(check, db.First(&account, user.Id).Error)
+				require.NoError(check, db.First(&current, token.Id).Error)
+				assert.Equal(check, initial-charged, account.Quota)
+				assert.Equal(check, initial-charged, current.RemainQuota)
+				assert.Equal(check, charged, current.UsedQuota)
+			}, 3*time.Second, 10*time.Millisecond)
+			var events []model.StatsQualityEvent
+			require.NoError(t, db.Where("request_id = ?", tc.name).Order("attempt").Find(&events).Error)
+			require.Len(t, events, 2+common.RetryTimes)
+			assert.Equal(t, "failure", events[1].Outcome)
+			assert.Nil(t, events[1].TTFTMS)
+			assert.Equal(t, common.RetryTimes, events[0].ChannelSwitches)
+			assert.Equal(t, common.RetryTimes, events[0].Retries)
+			if tc.retry {
+				assert.Equal(t, "success", events[0].Outcome)
+				assert.Equal(t, "success", events[2].Outcome)
+				assert.EqualValues(t, 2, events[0].OutputTokens)
+				assert.NotNil(t, events[0].TTFTMS)
+			} else {
+				assert.Equal(t, "failure", events[0].Outcome)
+			}
+		})
+	}
+}
 
 func TestRelayKeepAliveDuringImagePreparation(t *testing.T) {
 	settings := operation_setting.GetGeneralSetting()

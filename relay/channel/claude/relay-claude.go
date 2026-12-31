@@ -404,6 +404,9 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	if emptyErr := helper.EmptyStreamError(c, info); emptyErr != nil {
+		return nil, emptyErr
+	}
 	return stream.Finish(c, info, err)
 }
 
