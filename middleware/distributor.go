@@ -132,7 +132,10 @@ func Distribute() func(c *gin.Context) {
 			}
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
+		if setupErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); channel != nil && setupErr != nil {
+			abortWithOpenAiMessage(c, setupErr.StatusCode, setupErr.Error())
+			return
+		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
@@ -620,6 +623,11 @@ func getTaskOriginModelName(c *gin.Context) string {
 
 func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
 	c.Set("original_model", modelName) // for retry
+	if _, sharedImage := c.Get(jsplugin.ContextKeyImageRouting); sharedImage && channel != nil {
+		if err := pinImageChannelEndpoint(c, channel, modelName); err != nil {
+			return err
+		}
+	}
 	expectedPlugin := c.GetString("expected_task_plugin_key")
 	if channel == nil {
 		logTaskPluginChannelDecision(c, nil, modelName, "channel_rejected", "nil_channel")
@@ -677,7 +685,15 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)
 	common.SetContextKey(c, constant.ContextKeyChannelCreateTime, channel.CreatedTime)
 	common.SetContextKey(c, constant.ContextKeyChannelSetting, channel.GetSetting())
-	otherSettings := channel.GetOtherSettings()
+	var otherSettings dto.ChannelOtherSettings
+	if channel.Type == constant.ChannelTypeTaskPlugin {
+		// Do not clear unreadable plugin settings and then submit with defaults.
+		if channel.OtherSettings != "" && common.UnmarshalJsonStr(channel.OtherSettings, &otherSettings) != nil {
+			return types.NewError(errors.New("invalid task plugin channel settings"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
+	} else {
+		otherSettings = channel.GetOtherSettings()
+	}
 	// An ordinary request on a task plugin channel runs on the relay routes of
 	// its plugin, pinned for the request like a task relay pins its plugin.
 	var providerPlugin any

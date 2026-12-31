@@ -6,6 +6,7 @@ export type UpstreamKind = "vendor" | "new_api";
 /** Host-injected on every driver hook context. With "new_api" the driver uses its own native-route prefix and the host already set Bearer credentials. */
 export interface UpstreamContext {kind: UpstreamKind}
 export type MutableJSON<T> = T extends readonly (infer Item)[] ? MutableJSON<Item>[] : T extends object ? {-readonly [Key in keyof T]: MutableJSON<T[Key]>} : T;
+export interface ImageInfo {readonly width: number; readonly height: number; readonly format: string; readonly transparent: boolean}
 export interface HostUtils {
   hasCapability(name: string): boolean;
   /** Returns a JSON value with independent, mutable JS objects and arrays. Limits are 4 MiB of encoded JSON, 32 levels below the root and 32,768 nodes. */
@@ -22,6 +23,12 @@ export interface HostUtils {
   base64(value: string): string;
   base64URL(value: string): string;
   base64URLDecode(value: string): string;
+  /** Fully decode one PNG or JPEG per hook call after bounding its dimensions. */
+  isValidImageBase64?(value: string): boolean;
+  /** Returns WIDTHxHEIGHT or an empty string. Shares the per-hook check with isValidImageBase64. */
+  imageSizeBase64?(value: string): string;
+  /** Fully decoded image facts. Shares the same single check as imageSizeBase64. */
+  imageInfoBase64?(value: string): ImageInfo | null;
   volcSignV4(request: {method: string; url: string; headers?: Record<string, string>; body?: string; accessKey: string; secretKey: string; region?: string; service?: string; timestamp?: number}): Record<string, string>;
   /** Sends a synchronous request and returns redirects to the caller.
    * Driver hooks can read from the channel Base URL host and allowedHosts. login, refresh, revoke, exchangeKey and scheduled can also POST.
@@ -63,7 +70,7 @@ export type FilePlaceholder = Readonly<{__fileRef: string; encoding: "base64" | 
 export type DecodedBody =
   | Readonly<{kind: "json"; value: JSONValue}>
   | Readonly<{kind: "form"; fields: Readonly<Record<string, readonly string[]>>}>
-  | Readonly<{kind: "multipart"; fields: Readonly<Record<string, readonly string[]>>; files: readonly FileReference[]}>
+  | Readonly<{kind: "multipart"; fields: Readonly<Record<string, readonly string[]>>; files: readonly FileReference[]; partOrder?: readonly ({field: string; index: number} | {ref: string})[]}>
   | Readonly<{kind: "none"}>;
 
 /** requestHeaders: the client's request headers, as DriverContext.requestHeaders holds them. Older gateways do not pass them to decoders. */
@@ -149,7 +156,7 @@ export interface DriverContext {requestBody: unknown; /** Client request headers
 export interface TaskQueryContext {taskId: string; publicTaskId: string; action: string; model: string; upstreamModel: string; baseUrl: string; apiKey?: string; authHeader: string; auth?: unknown; credential?: JSONValue; upstream: UpstreamContext; config: Readonly<Record<string, JSONValue>>; channelOther?: string; data: unknown; state: unknown}
 export interface BatchQueryContext {baseUrl: string; apiKey?: string; authHeader: string; auth?: unknown; credential?: JSONValue; upstream: UpstreamContext; config: Readonly<Record<string, JSONValue>>; channelOther?: string; tasks: readonly TaskQueryContext[]}
 export type HookHTTPResponse = {readonly status: number; readonly headers: Readonly<Record<string, string>>}
-export interface RequestDescriptor {responseType?: "json" | "sse"; url: string; method?: string; headers?: Record<string, string>; /** JSON body may contain FilePlaceholder objects at any depth; the host replaces each with a Base64 or data-URL string. */ body?: unknown; credentialless?: boolean; action?: string; model?: string; rewriteModel?: string; bodyType?: "json" | "multipart"; parts?: readonly {name: string; value?: unknown; fileRef?: string; filename?: string}[]; /** buildContentRequest only: the artifact's bytes are the base64 string at this path of the JSON reply, a long-running operation. String keys and non-negative integer indices, at most 32 segments. */ contentPath?: readonly (string | number)[]; /** buildContentRequest with contentPath: the artifact's media type, default "video/mp4". */ mimeType?: string}
+export interface RequestDescriptor {/** Submit only. Prevent a second submission after a 2xx response if reading or parsing fails. */ noRetryAfterAccept?: boolean; responseType?: "json" | "sse"; url: string; method?: string; headers?: Record<string, string>; /** JSON body may contain FilePlaceholder objects at any depth; the host replaces each with a Base64 or data-URL string. */ body?: unknown; credentialless?: boolean; action?: string; model?: string; rewriteModel?: string; bodyType?: "json" | "multipart"; parts?: readonly {name: string; value?: unknown; fileRef?: string; filename?: string}[]; /** buildContentRequest only: the artifact's bytes are the base64 string at this path of the JSON reply, a long-running operation. String keys and non-negative integer indices, at most 32 segments. */ contentPath?: readonly (string | number)[]; /** buildContentRequest with contentPath: the artifact's media type, default "video/mp4". */ mimeType?: string}
 export interface UpstreamResponse {statusCode: number; headers: Readonly<Record<string, readonly string[]>>; body: unknown}
 export interface NormalizedTaskResult {taskId?: string; status: "NOT_START" | "SUBMITTED" | "QUEUED" | "IN_PROGRESS" | "SUCCESS" | "FAILURE" | "UNKNOWN"; progress?: string; reason?: string; url?: string; remoteUrl?: string; completionTokens?: number; totalTokens?: number}
 export interface TaskArtifact {key: string; type: "video" | "audio" | "image" | "file"; mimeType?: string}
@@ -188,6 +195,8 @@ export declare function parseTaskResult(ctx: TaskQueryContext, body: unknown, re
 export declare function parseBatchResult(ctx: BatchQueryContext, body: unknown, response: HookHTTPResponse): readonly (NormalizedTaskResult & {taskId: string; data?: unknown; state?: unknown})[];
 export declare function extractUsage(ctx: DriverContext & {usagePurpose?: "facts" | "billing_ratios"}): Readonly<Record<string, string | number | boolean>> | null;
 export declare function extractUsageOnSubmit(ctx: DriverContext, taskData: unknown): Readonly<Record<string, string | number | boolean>> | null;
+/** Optional. Returning false keeps only the URL when the host downloads an image for Base64 conversion. */
+export declare function validateDownloadedImage(ctx: ProtocolDecodeContext, info: ImageInfo): boolean;
 export declare function extractUsageOnComplete(task: TaskQueryContext, result: NormalizedTaskResult, data: unknown): Readonly<Record<string, string | number | boolean>> | null;
 export declare function listArtifacts(task: {taskId: string; status: string; action: string; data: unknown; producerVersion: string}): readonly TaskArtifact[];
 export declare function buildContentRequest(ctx: DriverContext & {artifactKey: string; data: unknown; state?: unknown; upstreamTaskId: string; clientRequest: {method: "GET" | "HEAD"; headers: Readonly<Record<string, string>>}}): RequestDescriptor;

@@ -150,8 +150,14 @@ export interface ChannelOtherSettings {
   upstream_model_update_last_check_time?: number
   upstream_model_update_last_detected_models?: string[]
   advanced_custom?: AdvancedCustomConfig
+  volc_speech?: VolcSpeechConfig
   /** The values of the bound plugin's channel settings (type 61). */
   plugin_config?: Record<string, unknown>
+}
+
+export interface VolcSpeechConfig {
+  default_tts_speaker?: string
+  asr_hotword_table_id?: string
 }
 
 export interface AdvancedCustomConfig {

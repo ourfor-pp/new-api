@@ -23,8 +23,9 @@ const (
 )
 
 type accessTokenRouteRule struct {
-	kind  accessTokenRuleKind
-	scope string
+	kind            accessTokenRuleKind
+	scope           string
+	additionalScope string
 }
 
 var (
@@ -215,17 +216,28 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// router/authz-router.go
 	"GET /api/authz/catalog": accessTokenScopeRule("user:read"),
 
+	"POST /api/token/:id/credits":              accessTokenScopeRule("token_credit:write"),
+	"GET /api/token/:id/credits/:operation_id": accessTokenScopeRule("token_credit:read"),
+	"GET /api/token/:id/usage/:section":        accessTokenScopeRule("token_usage:read"),
 	// router/api-router.go: /api/token
-	"GET /api/token/":            accessTokenScopeRule("api_key:read"),
-	"GET /api/token/search":      accessTokenScopeRule("api_key:read"),
-	"GET /api/token/auto-groups": accessTokenScopeRule("api_key:read"),
-	"GET /api/token/:id":         accessTokenScopeRule("api_key:read"),
-	"POST /api/token/:id/key":    accessTokenScopeRule("api_key:reveal"),
-	"POST /api/token/":           accessTokenScopeRule("api_key:write"),
-	"PUT /api/token/":            accessTokenScopeRule("api_key:write"),
-	"DELETE /api/token/:id":      accessTokenScopeRule("api_key:write"),
-	"POST /api/token/batch":      accessTokenScopeRule("api_key:write"),
-	"POST /api/token/batch/keys": accessTokenScopeRule("api_key:reveal"),
+	"GET /api/token/":                                    accessTokenScopeRule("api_key:read"),
+	"GET /api/token/search":                              accessTokenScopeRule("api_key:read"),
+	"GET /api/token/auto-groups":                         accessTokenScopeRule("api_key:read"),
+	"GET /api/token/:id":                                 accessTokenScopeRule("api_key:read"),
+	"POST /api/token/:id/key":                            accessTokenScopeRule("api_key:reveal"),
+	"POST /api/token/:id/quota-adjustments":              accessTokenScopeRule("api_key:write"),
+	"GET /api/token/:id/quota-adjustments/:operation_id": accessTokenScopeRule("api_key:read"),
+	"PATCH /api/token/:id/attributes":                    accessTokenScopeRule("api_key:write"),
+	"POST /api/token/provisions":                         accessTokenScopeRule("api_key:write"),
+	"GET /api/token/provisions/:operation_id":            accessTokenScopeRule("api_key:read"),
+	"POST /api/token/snapshots":                          accessTokenScopeRule("token_usage:read"),
+	"POST /api/token/cost-breakdown":                     {kind: accessTokenRuleScope, scope: service.AccessTokenScopeOf(authz.TokenUsageRead), additionalScope: service.AccessTokenScopeOf(authz.ChannelRead)},
+	"POST /api/token/usage-summary":                      accessTokenScopeRule("token_usage:read"),
+	"POST /api/token/":                                   accessTokenScopeRule("api_key:write"),
+	"PUT /api/token/":                                    accessTokenScopeRule("api_key:write"),
+	"DELETE /api/token/:id":                              accessTokenScopeRule("api_key:write"),
+	"POST /api/token/batch":                              accessTokenScopeRule("api_key:write"),
+	"POST /api/token/batch/keys":                         accessTokenScopeRule("api_key:reveal"),
 
 	// router/api-router.go: /api/redemption
 	"GET /api/redemption/":           accessTokenScopeRule("redemption:read"),

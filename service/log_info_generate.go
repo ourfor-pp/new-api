@@ -134,6 +134,9 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	appendParamOverrideInfo(relayInfo, other)
 	appendRequestPluginRecord(relayInfo, other)
 	appendStreamStatus(relayInfo, other)
+	if audit := relayInfo.VolcSpeechAudit; audit != nil {
+		other.SetPublic("volc_speech", audit.LogValue())
+	}
 	return other
 }
 

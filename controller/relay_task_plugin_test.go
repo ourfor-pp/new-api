@@ -301,6 +301,7 @@ func TestExecuteTaskSubmissionHonorsRouteRetainResult(t *testing.T) {
 				Route:  pluginruntime.Route{Method: http.MethodPost, Path: "/sync/images", Type: pluginruntime.RouteTypeSubmit, RetainResult: &retainFalse},
 			})
 			info := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+			info.StartTime = time.Now().Add(-30 * time.Second)
 			upstream := []byte(`{"data":[{"url":"https://cdn.example/a.png"}]}`)
 
 			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
@@ -328,6 +329,9 @@ func TestExecuteTaskSubmissionHonorsRouteRetainResult(t *testing.T) {
 				require.NoError(t, err)
 				assert.Empty(t, artifacts)
 			} else {
+				assert.Greater(t, stored.SubmitTime, info.StartTime.Unix())
+				assert.Zero(t, stored.StartTime)
+				assert.Zero(t, stored.FinishTime)
 				assert.Equal(t, int64(0), nullCount)
 				assert.JSONEq(t, string(upstream), string(stored.Data))
 			}
@@ -631,6 +635,7 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			common.SetContextKey(c, constant.ContextKeyChannelId, ch.Id)
 			common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
 			info := taskSubmissionRelayInfo(nil)
+			info.StartTime = time.Now().Add(-30 * time.Second)
 			info.UserId = user.Id
 			info.OriginModelName = "document-model"
 			info.UserGroup = "default"
@@ -649,7 +654,9 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
 			assert.Equal(t, want, stored.Quota)
 			assert.Equal(t, model.TaskStatus(tc.status), stored.Status)
-			assert.Positive(t, stored.FinishTime)
+			assert.Equal(t, info.StartTime.Unix(), stored.SubmitTime)
+			assert.Equal(t, stored.SubmitTime, stored.StartTime)
+			assert.GreaterOrEqual(t, stored.FinishTime-stored.StartTime, int64(30))
 			assert.Equal(t, float64(4), info.TieredBillingSnapshot.EstimatedQuotaBeforeGroup/(0.01*common.QuotaPerUnit))
 			if tc.status == "SUCCESS" {
 				assert.Equal(t, tc.count, stored.PrivateData.BillingContext.TieredSnapshot.UsageFacts["units"])
@@ -662,6 +669,7 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			require.NoError(t, db.Where("user_id = ?", user.Id).Find(&logs).Error)
 			require.Len(t, logs, 1)
 			assert.Equal(t, want, logs[0].Quota)
+			assert.Equal(t, int(stored.FinishTime-info.StartTime.Unix()), logs[0].UseTime)
 			var other map[string]any
 			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
 			if tc.status == "SUCCESS" {
@@ -732,11 +740,6 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 		{"subscription retry succeeds and settles idempotently", 1, 200, "subscription_only", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.billingPref == "subscription_only" && tc.status != 200 && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-				// model.RefundSubscriptionPreConsume opens a nested DB.Transaction,
-				// which deadlocks on a single-connection SQLite :memory: pool.
-				t.Skip("subscription refund requires multi-connection DB (verified on MySQL and PostgreSQL)")
-			}
 			initial := int(20 * common.QuotaPerUnit)
 			charge := common.QuotaRound(0.01 * common.QuotaPerUnit)
 			user := model.User{Username: fmt.Sprintf("retry_user_%d", i), AffCode: fmt.Sprintf("retry_%d", i), Quota: initial}

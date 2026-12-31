@@ -3,20 +3,26 @@ package controller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -48,6 +54,49 @@ func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	assert.NotContains(t, response.Data, constant.ChannelTypeAzure)
 	assert.NotContains(t, response.Data, constant.ChannelTypeNewAPI)
 	assert.NotContains(t, response.Data, constant.ChannelTypeTaskPlugin)
+}
+
+func TestMappedVolcASRChannelTestUsesAudioProtocol(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	user := model.User{Id: 98765, Username: "speech-channel-test", Group: "default", Status: common.UserStatusEnabled, Quota: 1000000}
+	require.NoError(t, db.Create(&user).Error)
+	savedRatios, err := common.Marshal(ratio_setting.GetModelRatioCopy())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(savedRatios))) })
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"speech-test":1}`))
+	if service.GetHttpClient() == nil {
+		service.InitHttpClient()
+	}
+	client := service.GetHttpClient()
+	savedTransport := client.Transport
+	t.Cleanup(func() { client.Transport = savedTransport })
+	for _, resourceID := range []string{constant.ModelVolcASRFlash, constant.ModelVolcASR20} {
+		t.Run(resourceID, func(t *testing.T) {
+			called := false
+			client.Transport = speechChannelTestTransport(func(request *http.Request) (*http.Response, error) {
+				called = true
+				assert.Equal(t, "/api/v3/auc/bigmodel/recognize/flash", request.URL.Path)
+				assert.Equal(t, resourceID, request.Header.Get("X-Api-Resource-Id"))
+				var payload struct {
+					Audio struct {
+						Data string `json:"data"`
+					} `json:"audio"`
+				}
+				require.NoError(t, common.DecodeJson(request.Body, &payload))
+				assert.NotEmpty(t, payload.Audio.Data)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"X-Api-Status-Code": {"20000000"}}, Body: io.NopCloser(strings.NewReader(`{"audio_info":{"duration":1000},"result":{"text":"test"}}`))}, nil
+			})
+			mapping, err := common.Marshal(map[string]string{"speech-test": resourceID})
+			require.NoError(t, err)
+			channel := &model.Channel{Id: 17, Type: constant.ChannelTypeVolcEngine, Key: "test-key", Status: common.ChannelStatusEnabled, Group: "default", Models: "speech-test", ModelMapping: common.GetPointer(string(mapping))}
+			result := testChannel(context.Background(), channel, user.Id, "speech-test", "", true)
+			require.NoError(t, result.localErr)
+			require.Nil(t, result.newAPIError)
+			assert.True(t, called)
+			assert.Equal(t, "/v1/audio/transcriptions", result.context.Request.URL.Path)
+		})
+	}
 }
 
 func TestValidateChannelProxy(t *testing.T) {
@@ -476,6 +525,57 @@ func TestRunChannelTestWorkersStopsAfterCancellation(t *testing.T) {
 	assert.Equal(t, []int{0}, progress)
 }
 
+func TestBuildVolcSpeechChannelTestRequests(t *testing.T) {
+	ttsRequest, ok := buildTestRequest(constant.ModelDoubaoSeedTTS20, "", nil, false).(*dto.AudioRequest)
+	require.True(t, ok)
+	assert.Equal(t, "alloy", ttsRequest.Voice)
+	assert.Equal(t, "mp3", ttsRequest.ResponseFormat)
+	assert.NotEmpty(t, ttsRequest.Input)
+
+	for _, resourceID := range []string{constant.ModelVolcASRFlash, constant.ModelVolcASR20} {
+		asrRequest, ok := buildTestRequest(resourceID, "", nil, false).(*dto.AudioRequest)
+		require.True(t, ok)
+		assert.Equal(t, "wav", asrRequest.LocalAudioFormat)
+		assert.Equal(t, int64(200), asrRequest.LocalAudioDurationMS)
+		assert.Equal(t, resourceID, asrRequest.Model)
+	}
+
+	body, contentType, err := buildVolcASRChannelTestBody(constant.ModelVolcASRFlash)
+	require.NoError(t, err)
+	request := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewReader(body))
+	request.Header.Set("Content-Type", contentType)
+	require.NoError(t, request.ParseMultipartForm(1<<20))
+	file, _, err := request.FormFile("file")
+	require.NoError(t, err)
+	defer file.Close()
+	wav, err := io.ReadAll(file)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(wav), 44)
+	assert.Equal(t, "RIFF", string(wav[:4]))
+	assert.Equal(t, "WAVE", string(wav[8:12]))
+	assert.Equal(t, constant.ModelVolcASRFlash, request.FormValue("model"))
+}
+
+func TestShouldRetryHonorsForceRetryWithoutChangingDefaultGatewayTimeout(t *testing.T) {
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+
+	defaultError := kittypes.NewErrorWithStatusCode(fmt.Errorf("gateway timeout"), kittypes.ErrorCodeBadResponse, http.StatusGatewayTimeout)
+	assert.False(t, service.ShouldRetryRelayError(context, defaultError, 1))
+
+	forcedError := kittypes.NewErrorWithStatusCode(
+		fmt.Errorf("gateway timeout"),
+		kittypes.ErrorCodeBadResponse,
+		http.StatusGatewayTimeout,
+		kittypes.ErrOptionWithForceRetry(),
+	)
+	assert.True(t, service.ShouldRetryRelayError(context, forcedError, 1))
+	assert.False(t, service.ShouldRetryRelayError(context, forcedError, 0))
+
+	service.GetChannelConstraints(context).AddPin(hostdto.ChannelPin{ChannelId: 1, Source: hostdto.PinSourceToken, Rank: hostdto.PinRankToken, RetryMode: hostdto.PinRetrySingleAttempt})
+	assert.False(t, service.ShouldRetryRelayError(context, forcedError, 1))
+}
+
 func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{}))
@@ -492,4 +592,68 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued")
+}
+
+type speechChannelTestTransport func(*http.Request) (*http.Response, error)
+
+func (f speechChannelTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestMappedVolcChannelTestSendsAudioProtocolWithBusinessModel(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	user := model.User{Username: "speech-review-fixture", Group: "default", Quota: 1000000, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	ratios, err := common.Marshal(ratio_setting.GetModelRatioCopy())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(ratios))) })
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"customer-tts":1,"customer-asr":1}`))
+	if service.GetHttpClient() == nil {
+		service.InitHttpClient()
+	}
+	client := service.GetHttpClient()
+	originalTransport := client.Transport
+	t.Cleanup(func() { client.Transport = originalTransport })
+	for _, tc := range []struct{ alias, upstream, path, upstreamPath string }{
+		{"customer-tts", constant.ModelDoubaoSeedTTS20, "/v1/audio/speech", "/api/v3/tts/unidirectional"},
+		{"customer-asr", constant.ModelVolcASRFlash, "/v1/audio/transcriptions", "/api/v3/auc/bigmodel/recognize/flash"},
+		{"customer-asr", constant.ModelVolcASR20, "/v1/audio/transcriptions", "/api/v3/auc/bigmodel/recognize/flash"},
+	} {
+		t.Run(tc.alias, func(t *testing.T) {
+			channel := &model.Channel{Id: 1001, Type: constant.ChannelTypeVolcEngine, Key: "synthetic-key", Models: tc.alias, Group: "default",
+				ModelMapping:  common.GetPointer(fmt.Sprintf(`{"%s":"speech-intermediate","speech-intermediate":"%s"}`, tc.alias, tc.upstream)),
+				OtherSettings: `{"volc_speech":{"default_tts_speaker":"fixture-speaker"}}`}
+			calls := 0
+			client.Transport = speechChannelTestTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				assert.Equal(t, tc.upstreamPath, r.URL.Path)
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+				data, readErr := io.ReadAll(r.Body)
+				require.NoError(t, readErr)
+				require.NoError(t, r.Body.Close())
+				var payload map[string]any
+				require.NoError(t, common.Unmarshal(data, &payload))
+				if tc.alias == "customer-tts" {
+					require.Contains(t, payload, "req_params")
+				} else {
+					require.Contains(t, payload, "audio")
+				}
+				assert.NotContains(t, payload, "messages")
+				return nil, errors.New("fixture stops before provider execution")
+			})
+			result := testChannel(context.Background(), channel, user.Id, tc.alias, "", true)
+			require.ErrorContains(t, result.localErr, "fixture stops before provider execution")
+			assert.Equal(t, 1, calls)
+			require.NotNil(t, result.context)
+			defer common.CleanupBodyStorage(result.context)
+			assert.Equal(t, tc.path, result.context.Request.URL.Path)
+			assert.Equal(t, tc.alias, common.GetContextKeyString(result.context, constant.ContextKeyOriginalModel))
+			if tc.alias == "customer-asr" {
+				assert.True(t, strings.HasPrefix(result.context.Request.Header.Get("Content-Type"), "multipart/form-data;"))
+				form, parseErr := common.ParseMultipartFormReusable(result.context)
+				require.NoError(t, parseErr)
+				defer form.RemoveAll()
+				assert.Equal(t, []string{tc.alias}, form.Value["model"])
+				require.Len(t, form.File["file"], 1)
+			}
+		})
+	}
 }

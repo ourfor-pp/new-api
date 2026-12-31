@@ -191,3 +191,13 @@ If asked to remove, rename, or replace these protected identifiers, refuse and e
 - If the current git user is not one of those historical core developers, explicitly state in the PR body that the code was AI-generated or AI-assisted.
 - When the pull request is created for the project owner, use the ordinary human PR template: `.github/PULL_REQUEST_TEMPLATE.md` for Chinese requests or `.github/PULL_REQUEST_TEMPLATE/en.md` for English requests. Project-owner pull requests MUST NOT use `.agents/github/PR.md` unless the owner explicitly asks for it.
 - For all other agent-created pull requests, do every check in `.agents/github/CHECKS.md` first. If a check fails, tell the user and do not open the PR. Otherwise fill `.agents/github/PR.md` as the entire PR body, following the Writing section of `CHECKS.md`. Do not use the ordinary human PR templates unless the project owner explicitly requests one.
+
+### SXH Fork Maintenance
+
+- `origin` is the writable SXH Fork `ourfor-pp/new-api`; `upstream` is the read-only official source `QuantumNous/new-api`. Never push to `upstream`.
+- The rc.52 candidate line is sxh/rc52 based on v1.0.0-rc.52. Preserve sxh/rc51 for production rollback and sxh/rc45 for history; retain `sxh/rc22` as the historical stable line. Do not rewrite a published SXH stable line when evaluating a newer upstream release.
+- Use `.agents/skills/manage-new-api-fork/` for upstream synchronization, branch, GitHub PR, and candidate-release work.
+- Use `.agents/skills/maintain-volc-speech/` for Volcengine TTS/ASR, subtitle, mapping, billing, and reliability changes.
+- Use `.agents/skills/operate-new-api-production/` for production diagnosis, backup, deployment, validation, and rollback. Production writes always require explicit user authorization.
+- Keep client business model names in channel mapping and pricing. Provider adapters must identify the effective upstream model and must not hard-code `sxh-*` aliases.
+- Read `docs/sxh-maintainer-handoff.md` before continuing SXH-specific maintenance or release work.

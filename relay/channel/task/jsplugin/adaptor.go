@@ -48,9 +48,11 @@ func ClientRequestHeaders(header http.Header) map[string]string {
 const maxTaskPluginPersistedJSONBytes = 1 << 20
 
 type TaskAdaptor struct {
-	plugin         *pluginruntime.LoadedPlugin
-	info           *relaycommon.RelayInfo
-	submit         *requestDescriptor
+	plugin *pluginruntime.LoadedPlugin
+	info   *relaycommon.RelayInfo
+	submit *requestDescriptor
+	// Frozen with the submit descriptor for estimation and immediate settlement.
+	submitConfig   pluginruntime.RawJSON
 	routeRequest   *pluginruntime.RouteRequestContext
 	requestHeaders map[string]string
 	files          []map[string]any
@@ -86,6 +88,8 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Plugin == a.plugin {
 			if protocolValue, present := c.Get(pluginruntime.ContextKeyProtocolRequest); present {
 				if protocolContext, valid := protocolValue.(pluginruntime.ProtocolRequestContext); valid {
+					// Re-decode with this channel's mapping, even when the previous attempt used another model.
+					protocolContext.UpstreamModel = info.UpstreamModelName
 					if pinned.Protocol == pluginruntime.ProtocolOpenAIImage {
 						var err error
 						protocolContext, err = applyImageProtocolParamOverride(protocolContext, info)
@@ -502,7 +506,12 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	streaming := a.submit != nil && a.submit.ResponseType == "sse"
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	eventStream := mediaType == "text/event-stream"
-	acceptedStream := streaming || eventStream
+	endpoint, _ := c.Get(pluginruntime.ContextKeyPinnedEndpoint)
+	pinned, _ := endpoint.(pluginruntime.PinnedEndpoint)
+	image := pinned.Protocol == pluginruntime.ProtocolOpenAIImage
+	// A 2xx image submission can already be billable even if the response
+	// is truncated or the plugin cannot decode it. Non-2xx bypass this hook.
+	acceptedSubmission := resp.StatusCode/100 == 2 && (image || (a.submit != nil && a.submit.NoRetryAfterAccept))
 	relayed := false
 	defer func() {
 		switch {
@@ -515,7 +524,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 			a.keepReservation = true
 			submitted = &channel.TaskSubmitResponse{UpstreamTaskID: info.PublicTaskID, Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: taskcommon.ProgressComplete}}
 			taskErr = nil
-		case acceptedStream:
+		case streaming || eventStream || acceptedSubmission:
 			taskErr.NoRetry = true
 		}
 	}()
@@ -542,7 +551,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		var body []byte
 		body, err = io.ReadAll(io.LimitReader(resp.Body, replyLimit+1))
 		if err == nil && int64(len(body)) > replyLimit {
-			err = fmt.Errorf("task submit response exceeds size limit")
+			return nil, service.TaskErrorWrapper(errors.New("task submit response exceeds size limit"), "read_response_body_failed", http.StatusBadGateway, common.UpstreamAddresses(c)...)
 		}
 		responseBody = string(body)
 		var decoded any
@@ -551,9 +560,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		}
 	}
 	if err != nil {
-		failure := service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusBadGateway, common.UpstreamAddresses(c)...)
-		failure.NoRetry = streaming
-		return nil, failure
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusBadGateway, common.UpstreamAddresses(c)...)
 	}
 	headers := make(map[string][]string, len(resp.Header))
 	maps.Copy(headers, resp.Header)
@@ -1423,6 +1430,10 @@ func (a *TaskAdaptor) applyUpstreamCredentials(ctx map[string]any, channelType i
 // serves (meta.channelTypes) the channel's raw other setting as channelOther.
 func (a *TaskAdaptor) applyChannelContext(ctx map[string]any, channelType int) {
 	ctx["config"] = map[string]any{}
+	if channelType == constant.ChannelTypeTaskPlugin && a.submitConfig != nil {
+		ctx["config"] = a.submitConfig
+		return
+	}
 	if a.info == nil || !a.info.HasChannelMeta() || a.info.ChannelId == 0 || channelType == constant.ChannelTypeNewAPI {
 		return
 	}
@@ -1442,6 +1453,26 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 		return a.submit, nil
 	}
 	if info.HasChannelMeta() {
+		if info.ChannelType == constant.ChannelTypeTaskPlugin && a.plugin.Meta.ChannelConfig != nil {
+			// Prefer the selected channel. Direct driver invocations may only have an ID.
+			settings, selected := common.GetContextKeyType[kitdto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
+			if !selected {
+				settings = info.ChannelOtherSettings
+			}
+			if !selected && len(settings.PluginConfig) == 0 && info.ChannelId != 0 {
+				channel, err := model.CacheGetChannel(info.ChannelId)
+				if err != nil {
+					return nil, errors.New("task plugin channel config unavailable")
+				}
+				if channel.OtherSettings != "" && common.UnmarshalJsonStr(channel.OtherSettings, &settings) != nil {
+					return nil, errors.New("invalid task plugin channel config")
+				}
+			}
+			if len(settings.PluginConfig) > 0 && common.GetJsonType(settings.PluginConfig) != "object" {
+				return nil, errors.New("invalid task plugin channel config")
+			}
+			a.submitConfig = pluginruntime.RawJSON(a.plugin.ChannelConfigFor(settings.PluginConfig))
+		}
 		if err := a.useFreshSubmitCredential(c, info); err != nil {
 			return nil, err
 		}

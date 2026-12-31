@@ -71,6 +71,7 @@ func init() {
 		ReservedRouteNamespaces: reservedRouteNamespaces,
 		ReservedKeys:            []string{"api"},
 		Debug:                   logger.LogDebug,
+		Warn:                    logger.LogWarn,
 	})
 }
 

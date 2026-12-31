@@ -429,6 +429,7 @@ func TestBuildTaskPluginRouteRequestBodyUnion(t *testing.T) {
 	require.NoError(t, err)
 	_, err = file.Write([]byte("file bytes stay in Go"))
 	require.NoError(t, err)
+	require.NoError(t, writer.WriteField("input", "ref-url"))
 	require.NoError(t, writer.Close())
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/body", bytes.NewReader(multipartBody.Bytes()))
@@ -442,6 +443,9 @@ func TestBuildTaskPluginRouteRequestBodyUnion(t *testing.T) {
 	files := decodedBody["files"].([]map[string]any)
 	require.Len(t, files, 1)
 	assert.Equal(t, "image.png", files[0]["filename"])
+	assert.Equal(t, []map[string]any{
+		{"field": "tag", "index": 0}, {"field": "tag", "index": 1}, {"ref": "request_file:input"}, {"field": "input", "index": 0},
+	}, decodedBody["partOrder"])
 	assert.NotContains(t, fmt.Sprint(files[0]), "file bytes stay in Go")
 }
 
@@ -3150,4 +3154,15 @@ func TestNativeRouteCredentialRewritesOnlyTheVendorsOwnForm(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTaskPluginRejectsUnreadableChannelSettings(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	const damaged = `{"plugin_config":`
+	ch := &model.Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin, OtherSettings: damaged}
+	err := SetupContextForSelectedChannel(c, ch, "image")
+	require.NotNil(t, err)
+	assert.Contains(t, err.Error(), "invalid task plugin channel settings")
+	assert.Equal(t, damaged, ch.OtherSettings)
 }

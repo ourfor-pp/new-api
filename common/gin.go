@@ -85,7 +85,13 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 	contentLength := c.Request.ContentLength
 
 	// 使用新的存储系统
-	storage, err := CreateBodyStorageFromReader(c.Request.Body, contentLength, maxBytes)
+	var storage BodyStorage
+	var err error
+	if shouldSpoolTranscriptionMultipartToDisk(c, contentLength) {
+		storage, err = CreateDiskBodyStorageFromReader(c.Request.Body, maxBytes)
+	} else {
+		storage, err = CreateBodyStorageFromReader(c.Request.Body, contentLength, maxBytes)
+	}
 	_ = c.Request.Body.Close()
 
 	if err != nil {
@@ -100,6 +106,24 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 	c.Set(KeyBodyStorage, storage)
 
 	return storage, nil
+}
+
+func shouldSpoolTranscriptionMultipartToDisk(c *gin.Context, contentLength int64) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	if c.Request.URL.Path != "/v1/audio/transcriptions" {
+		return false
+	}
+	if !strings.Contains(c.Request.Header.Get("Content-Type"), gin.MIMEMultipartPOSTForm) {
+		return false
+	}
+	threshold := GetDiskCacheThresholdBytes()
+	multipartLimit := multipartMemoryLimit()
+	if threshold <= 0 || threshold > multipartLimit {
+		threshold = multipartLimit
+	}
+	return contentLength <= 0 || contentLength >= threshold
 }
 
 // GetBodyStorage 获取请求体存储对象（用于需要多次读取的场景）
@@ -407,6 +431,12 @@ func ParseMultipartFormReusable(c *gin.Context) (*multipart.Form, error) {
 		return nil, seekErr
 	}
 	c.Request.Body = io.NopCloser(storage)
+	if err != nil {
+		if form != nil {
+			_ = form.RemoveAll()
+		}
+		return nil, err
+	}
 	return form, nil
 }
 
@@ -460,7 +490,19 @@ func parseMultipartFormData(c *gin.Context, v any) error {
 	}
 	defer form.RemoveAll()
 	formMap := make(map[string]any)
+	granularities := append(append([]string(nil), form.Value["timestamp_granularities"]...), form.Value["timestamp_granularities[]"]...)
 	for key, vals := range form.Value {
+		if key == "timestamp_granularities" || key == "timestamp_granularities[]" {
+			continue
+		}
+		if key == "speech_options" && len(vals) == 1 {
+			var options any
+			if err := Unmarshal([]byte(vals[0]), &options); err != nil {
+				return fmt.Errorf("speech_options must be a JSON object: %w", err)
+			}
+			formMap[key] = options
+			continue
+		}
 		if len(vals) == 1 {
 			formMap[key] = vals[0]
 		} else {
@@ -468,6 +510,9 @@ func parseMultipartFormData(c *gin.Context, v any) error {
 		}
 	}
 
+	if len(granularities) > 0 {
+		formMap["timestamp_granularities"] = granularities
+	}
 	return processFormMap(formMap, v)
 }
 

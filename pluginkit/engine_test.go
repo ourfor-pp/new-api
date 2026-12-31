@@ -68,6 +68,39 @@ export const meta = { apiVersion: 1, key: "mock" };
 	assert.Equal(t, map[string]any{"apiVersion": int64(1), "key": "mock"}, meta)
 }
 
+func TestInlineImageValidationAndWarningBudgets(t *testing.T) {
+	var events []string
+	configureTestHost(t, Host{Warn: func(_ context.Context, _ string, args ...any) {
+		events = append(events, args[1].(string))
+	}})
+	engine, err := Compile(`export function check(image) {
+        console.warn("invalid event");
+        console.warn("image_above_channel_tier");
+        console.warn("duplicate");
+        return [utils.isValidImageBase64(image), utils.imageSizeBase64(image)];
+    }
+    export function size(image) {
+        return [utils.imageSizeBase64(image), utils.isValidImageBase64(image)];
+    }
+    export function imageFacts(image) {
+        return [utils.imageInfoBase64(image), utils.imageInfoBase64(image)];
+    }`, Options{Key: "test", Version: "1.0.0"})
+	require.NoError(t, err)
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	for range 2 {
+		result, err := engine.Call(t.Context(), "check", png)
+		require.NoError(t, err)
+		assert.Equal(t, []any{true, ""}, result)
+		result, err = engine.Call(t.Context(), "size", png)
+		require.NoError(t, err)
+		assert.Equal(t, []any{"1x1", false}, result)
+		result, err = engine.Call(t.Context(), "imageFacts", png)
+		require.NoError(t, err)
+		assert.Equal(t, []any{map[string]any{"width": int64(1), "height": int64(1), "format": "png", "transparent": false}, nil}, result)
+	}
+	assert.Equal(t, []string{"image_above_channel_tier", "image_above_channel_tier"}, events)
+}
+
 // TestUtilsSigningReproducesPublishedVectors rebuilds published request
 // signatures in plugin JavaScript from utils.sha256 and utils.hmacSHA256, with
 // the chained signing keys passed on as bytes.

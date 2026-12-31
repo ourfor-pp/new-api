@@ -1,9 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
 	"net/http"
 	"strings"
 	"time"
@@ -29,6 +32,10 @@ import (
 // protocol timeout elapses, and the plugin's render hook finally shapes the
 // OpenAI image response from the terminal task.
 func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEndpoint, deps pluginProtocolBridgeDeps) {
+	serveTaskPluginImageAttempt(c, pinned, deps, nil)
+}
+
+func serveTaskPluginImageAttempt(c *gin.Context, pinned pluginruntime.PinnedEndpoint, deps pluginProtocolBridgeDeps, attempt *imageChannelAttempt) {
 	deps = deps.withDefaults()
 	requestValue, exists := c.Get(pluginruntime.ContextKeyProtocolRequest)
 	protocolRequest, ok := requestValue.(pluginruntime.ProtocolRequestContext)
@@ -44,7 +51,14 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 	// The request plugins' report hooks receive the submission once the
 	// client has the response.
 	defer func() {
-		requestplugin.Report(c, types.RelayFormatTask, relayInfo, nil, taskReportError(taskErr))
+		if attempt == nil {
+			requestplugin.Report(c, types.RelayFormatTask, relayInfo, nil, taskReportError(taskErr))
+		} else {
+			attempt.info = relayInfo
+			if taskErr != nil {
+				attempt.err = taskReportError(taskErr)
+			}
+		}
 	}()
 	// DashScope bills the images as soon as it accepts the upstream call. A
 	// client that gives up while the submission is in flight must not cancel
@@ -91,6 +105,11 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		return
 	}
 	if taskErr != nil {
+		if attempt != nil {
+			attempt.taskErr = taskErr
+			attempt.err = taskSubmissionAPIError(taskErr)
+			return
+		}
 		respondTaskPluginImageError(c, taskErr)
 		return
 	}
@@ -171,6 +190,17 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 				continue
 			}
 			_, encoded, downloadErr := deps.downloadImage(url)
+			if downloadErr == nil {
+				info := downloadedImageInfo(encoded)
+				if info == nil {
+					downloadErr = errors.New("invalid or incomplete downloaded image")
+				} else if pinned.Plugin.Engine.HasExport("validateDownloadedImage") {
+					accepted, err := pinned.Plugin.Engine.CallPathWithAdmissionTimeout(c.Request.Context(), deps.admissionTimeout, "validateDownloadedImage", nil, protocolRequest.JSValue(), info)
+					if err != nil || accepted != true {
+						downloadErr = errors.New("downloaded image did not pass plugin validation")
+					}
+				}
+			}
 			if downloadErr != nil {
 				logger.LogWarn(c, common.LogText("task protocol image download failed; returning the upstream URL instead of b64_json: %s", common.MaskSensitiveInfo(downloadErr.Error(), common.UpstreamAddresses(c)...)))
 				continue
@@ -179,6 +209,28 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		}
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+// The download may have returned an error page or truncated pixels with HTTP
+// 200. Bound allocations before decoding, allowing up to a square 4K raster.
+func downloadedImageInfo(encoded string) map[string]any {
+	if len(encoded) == 0 || len(encoded) > 64<<20 {
+		return nil
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return nil
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 16384 || cfg.Height > 16384 || cfg.Width > (4096*4096)/cfg.Height {
+		return nil
+	}
+	img, format, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	alpha, ok := img.(interface{ Opaque() bool })
+	return map[string]any{"width": cfg.Width, "height": cfg.Height, "format": format, "transparent": ok && !alpha.Opaque()}
 }
 
 // waitTaskPluginImageTask polls an asynchronous image task inside the client

@@ -2206,7 +2206,7 @@ export function parseSubmitEvent(ctx,event,previous) {
 }
 export function parseSubmitResponse(ctx,response){
   if(response.body && response.body.document==="unreadable") throw new Error("unreadable result");
-  return {taskId:"vendor-document",taskData:response.body,immediate:{status:"SUCCESS"},state:{revision:1}};
+  return {taskId:"vendor-document",taskData:response.body,immediate:response.body && response.body.pending ? undefined : {status:"SUCCESS"},state:{revision:1}};
 }
 export function parseTaskResult(){return {status:"SUCCESS"};}
 export function buildQueryRequest(ctx){return {url:ctx.baseUrl+"/query"};}
@@ -2378,6 +2378,32 @@ func TestTaskSubmitStreamRelaysToNativeClients(t *testing.T) {
 			} else {
 				assert.ErrorIs(t, err, tc.wantErr)
 			}
+		})
+	}
+}
+
+func TestTaskSubmitAcceptedImageFailureDoesNotRetry(t *testing.T) {
+	plugin, err := pluginruntime.CompilePlugin(documentStreamPlugin, pluginruntime.Options{})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, protocol string
+		body           io.Reader
+		noRetry        bool
+	}{
+		{"truncated image", pluginruntime.ProtocolOpenAIImage, iotest.ErrReader(io.ErrUnexpectedEOF), true},
+		{"unreadable image", pluginruntime.ProtocolOpenAIImage, strings.NewReader(`{"document":"unreadable"}`), true},
+		{"unreadable video", "openai_video", strings.NewReader(`{"document":"unreadable"}`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{OriginModelName: "alias", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "document"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "public-document"}}
+			adaptor := New(plugin)
+			adaptor.Init(info)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/compile", nil)
+			c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{Plugin: plugin, Protocol: tc.protocol})
+			_, taskErr := adaptor.ParseResponse(c, &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(tc.body)}, info)
+			require.NotNil(t, taskErr)
+			assert.Equal(t, tc.noRetry, taskErr.NoRetry)
 		})
 	}
 }

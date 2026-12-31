@@ -296,9 +296,26 @@ func GetTokenUsage(c *gin.Context) {
 	})
 }
 
-func AddToken(c *gin.Context) {
+func AddToken(c *gin.Context) { addToken(c, false) }
+
+func addToken(c *gin.Context, provisioning bool) {
+	if provisioning {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16384)
+	}
 	request := tokenRequest{}
-	err := c.ShouldBindJSON(&request)
+	operation := ""
+	var err error
+	if provisioning {
+		var input struct {
+			tokenRequest
+			OperationID string `json:"operation_id"`
+		}
+		err = c.ShouldBindJSON(&input)
+		request = input.tokenRequest
+		operation = input.OperationID
+	} else {
+		err = c.ShouldBindJSON(&request)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -324,14 +341,16 @@ func AddToken(c *gin.Context) {
 	}
 	// 检查用户令牌数量是否已达上限
 	maxTokens := operation_setting.GetMaxUserTokens()
-	count, err := model.CountUserTokens(c.GetInt("id"))
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	if int(count) >= maxTokens {
-		common.ApiErrorT(c, "Maximum number of tokens reached ({{max}})", map[string]any{"max": maxTokens})
-		return
+	if !provisioning {
+		count, err := model.CountUserTokens(c.GetInt("id"))
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if int(count) >= maxTokens {
+			common.ApiErrorT(c, "Maximum number of tokens reached ({{max}})", map[string]any{"max": maxTokens})
+			return
+		}
 	}
 	if token.Group == "auto" {
 		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
@@ -364,6 +383,24 @@ func AddToken(c *gin.Context) {
 		AutoGroups:         token.AutoGroups,
 	}
 	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
+
+	if provisioning {
+		cleanToken.Status = common.TokenStatusEnabled
+		receipt, created, e := model.CreateTokenProvision(c.Request.Context(), c.GetInt("id"), operation, cleanToken, maxTokens)
+		if e != nil {
+			writeTokenProvisionError(c, e)
+			return
+		}
+		params["id"] = receipt.TokenID
+		params["operation_id"] = receipt.OperationID
+		common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+		status := http.StatusOK
+		if created {
+			status = http.StatusCreated
+		}
+		c.JSON(status, gin.H{"success": true, "data": receipt})
+		return
+	}
 	err = cleanToken.Insert()
 	if err != nil {
 		common.ApiError(c, err)
@@ -470,7 +507,11 @@ func UpdateToken(c *gin.Context) {
 			}
 		}
 	}
-	err = cleanToken.Update()
+	if statusOnly != "" {
+		err = cleanToken.SelectUpdate()
+	} else {
+		err = cleanToken.Update()
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

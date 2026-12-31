@@ -12,6 +12,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"image/jpeg"
+	"image/png"
 	"maps"
 	"math"
 	"net/url"
@@ -42,6 +44,15 @@ type volcSignRequest struct {
 // running on runtime, or nil outside one; utils.fetch reads its fetcher and
 // budget there, so no request data lives in the runtime's globals.
 func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() time.Time, logOutput func(string), currentCall func() *runtimeCall) error {
+	checkImage := func(args []moejs.Value) *inlineImageInfo {
+		call := currentCall()
+		value := moejs.Arg(args, 0)
+		if call == nil || call.checkedImage || !value.IsString() {
+			return nil
+		}
+		call.checkedImage = true
+		return decodeInlineImage(value.AsString().GoString())
+	}
 	r := runtime.Realm()
 	jsonTools, err := namespaceObject(r, map[string]moejs.Value{
 		"clone": runtime.Function("clone", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -211,6 +222,26 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
 			}
 			return encodeDigest(r, signature, encoding)
 		}),
+		"isValidImageBase64": runtime.Function("isValidImageBase64", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			return moejs.Bool(checkImage(args) != nil), nil
+		}),
+		"imageSizeBase64": runtime.Function("imageSizeBase64", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			info := checkImage(args)
+			if info == nil {
+				return moejs.String(""), nil
+			}
+			return moejs.String(fmt.Sprintf("%dx%d", info.width, info.height)), nil
+		}),
+		"imageInfoBase64": runtime.Function("imageInfoBase64", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			info := checkImage(args)
+			if info == nil {
+				return moejs.Null(), nil
+			}
+			return namespaceObject(r, map[string]moejs.Value{
+				"width": moejs.Int(int64(info.width)), "height": moejs.Int(int64(info.height)),
+				"format": moejs.String(info.format), "transparent": moejs.Bool(info.transparent),
+			})
+		}),
 		"base64": runtime.Function("base64", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			value, err := stringValue(r, moejs.Arg(args, 0))
 			if err != nil {
@@ -314,6 +345,18 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
 		return err
 	}
 	console, err := namespaceObject(r, map[string]moejs.Value{
+		"warn": runtime.Function("warn", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			call, warn := currentCall(), hostConfig().Warn
+			code := moejs.Arg(args, 0)
+			if call != nil && warn != nil && !call.warned && code.IsString() {
+				event := code.AsString().GoString()
+				if len(event) > 0 && len(event) <= 64 && strings.Trim(event, "abcdefghijklmnopqrstuvwxyz0123456789_") == "" {
+					call.warned = true
+					warn(call.ctx, "task_plugin plugin=%q event=%s", identity(), event)
+				}
+			}
+			return moejs.Undefined(), nil
+		}),
 		"log": runtime.Function("log", 0, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			parts := make([]string, len(args))
 			for i, argument := range args {
@@ -497,4 +540,36 @@ func signVolcV4(request volcSignRequest, now func() time.Time) (map[string]strin
 		"X-Date":           xDate,
 		"X-Content-Sha256": hex.EncodeToString(bodyHash[:]),
 	}, nil
+}
+
+type inlineImageInfo struct {
+	width, height int
+	format        string
+	transparent   bool
+}
+
+// Bound the decoded raster before allocating it. A valid header alone does
+// not establish that the compressed pixels and final markers are complete.
+func decodeInlineImage(encoded string) *inlineImageInfo {
+	if len(encoded) == 0 || len(encoded) > 64<<20 || strings.ContainsAny(encoded, "\r\n") {
+		return nil
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return nil
+	}
+	format, decodeConfig, decode := "png", png.DecodeConfig, png.Decode
+	if bytes.HasPrefix(raw, []byte{0xff, 0xd8}) {
+		format, decodeConfig, decode = "jpeg", jpeg.DecodeConfig, jpeg.Decode
+	}
+	config, err := decodeConfig(bytes.NewReader(raw))
+	if err != nil || config.Width < 1 || config.Height < 1 || config.Width > 16384 || config.Height > 16384 || config.Width > 8294400/config.Height {
+		return nil
+	}
+	img, err := decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	alpha, ok := img.(interface{ Opaque() bool })
+	return &inlineImageInfo{width: config.Width, height: config.Height, format: format, transparent: ok && !alpha.Opaque()}
 }

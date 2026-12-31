@@ -38,17 +38,18 @@ var ErrSubmitClientResponse = errors.New("parseSubmitResponse must not return cl
 // (buildSubmitRequest, buildQueryRequest, buildBatchQueryRequest,
 // buildContentRequest).
 type RequestDescriptor struct {
-	ResponseType   string            `json:"responseType"`
-	URL            string            `json:"url"`
-	Method         string            `json:"method"`
-	Headers        map[string]string `json:"headers"`
-	Body           any               `json:"body"`
-	Credentialless bool              `json:"credentialless"`
-	Action         string            `json:"action"`
-	Model          string            `json:"model"`
-	RewriteModel   string            `json:"rewriteModel"`
-	BodyType       string            `json:"bodyType"`
-	Parts          []RequestPart     `json:"parts"`
+	ResponseType       string            `json:"responseType"`
+	NoRetryAfterAccept bool              `json:"noRetryAfterAccept"`
+	URL                string            `json:"url"`
+	Method             string            `json:"method"`
+	Headers            map[string]string `json:"headers"`
+	Body               any               `json:"body"`
+	Credentialless     bool              `json:"credentialless"`
+	Action             string            `json:"action"`
+	Model              string            `json:"model"`
+	RewriteModel       string            `json:"rewriteModel"`
+	BodyType           string            `json:"bodyType"`
+	Parts              []RequestPart     `json:"parts"`
 
 	// ContentPath and MimeType are read from buildContentRequest only: the
 	// artifact's bytes are a base64 string at that path of the JSON reply.
@@ -63,17 +64,18 @@ type RequestDescriptor struct {
 // JSON order returns it: decoded from the JSON.stringify text of the result,
 // with the body kept as that text.
 type orderedRequestDescriptor struct {
-	ResponseType   string            `json:"responseType"`
-	URL            string            `json:"url"`
-	Method         string            `json:"method"`
-	Headers        map[string]string `json:"headers"`
-	Body           json.RawMessage   `json:"body"`
-	Credentialless bool              `json:"credentialless"`
-	Action         string            `json:"action"`
-	Model          string            `json:"model"`
-	RewriteModel   string            `json:"rewriteModel"`
-	BodyType       string            `json:"bodyType"`
-	Parts          []RequestPart     `json:"parts"`
+	ResponseType       string            `json:"responseType"`
+	NoRetryAfterAccept bool              `json:"noRetryAfterAccept"`
+	URL                string            `json:"url"`
+	Method             string            `json:"method"`
+	Headers            map[string]string `json:"headers"`
+	Body               json.RawMessage   `json:"body"`
+	Credentialless     bool              `json:"credentialless"`
+	Action             string            `json:"action"`
+	Model              string            `json:"model"`
+	RewriteModel       string            `json:"rewriteModel"`
+	BodyType           string            `json:"bodyType"`
+	Parts              []RequestPart     `json:"parts"`
 
 	ContentPath []any  `json:"contentPath"`
 	MimeType    string `json:"mimeType"`
@@ -101,7 +103,8 @@ func (p *LoadedPlugin) CallRequestDescriptor(ctx context.Context, hook string, a
 		return RequestDescriptor{}, err
 	}
 	descriptor := RequestDescriptor{
-		ResponseType: ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
+		NoRetryAfterAccept: ordered.NoRetryAfterAccept,
+		ResponseType:       ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
 		Credentialless: ordered.Credentialless, Action: ordered.Action, Model: ordered.Model,
 		RewriteModel: ordered.RewriteModel, BodyType: ordered.BodyType, Parts: ordered.Parts,
 		ContentPath: ordered.ContentPath, MimeType: ordered.MimeType,

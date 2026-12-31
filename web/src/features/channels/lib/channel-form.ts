@@ -284,6 +284,8 @@ export const channelFormSchema = z
     aws_key_type: z.enum(['ak_sk', 'api_key']).optional(), // AWS specific
     aws_api_type: z.enum(['invoke_model', 'mantle']).optional(),
     azure_responses_version: z.string().optional(), // Azure specific
+    volc_speech_default_tts_speaker: z.string().optional(), // VolcEngine Seed-TTS 2.0
+    volc_speech_asr_hotword_table_id: z.string().optional(), // VolcEngine ASR platform hotword table
     // Field passthrough controls (stored in settings JSON)
     allow_service_tier: z.boolean().optional(), // OpenAI/Anthropic
     disable_store: z.boolean().optional(), // OpenAI only
@@ -491,6 +493,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   aws_key_type: 'ak_sk',
   aws_api_type: 'invoke_model',
   azure_responses_version: '',
+  volc_speech_default_tts_speaker: '',
+  volc_speech_asr_hotword_table_id: '',
   // Field passthrough controls
   allow_service_tier: false,
   disable_store: false,
@@ -593,6 +597,8 @@ export function transformChannelToFormDefaults(
   let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
   let advancedCustom = ''
+  let volcSpeechDefaultTTSSpeaker = ''
+  let volcSpeechASRHotwordTableID = ''
   let pluginConfig: Record<string, unknown> = {}
   let pluginRoutes: Record<string, boolean> = {}
 
@@ -628,6 +634,10 @@ export function transformChannelToFormDefaults(
       if (parsed.advanced_custom) {
         advancedCustom = stringifyAdvancedCustomConfig(parsed.advanced_custom)
       }
+      volcSpeechDefaultTTSSpeaker =
+        parsed.volc_speech?.default_tts_speaker || ''
+      volcSpeechASRHotwordTableID =
+        parsed.volc_speech?.asr_hotword_table_id || ''
       if (isJsonObjectValue(parsed.plugin_config)) {
         pluginConfig = parsed.plugin_config
       }
@@ -693,6 +703,8 @@ export function transformChannelToFormDefaults(
     upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
     upstream_model_update_ignored_models: upstreamModelUpdateIgnoredModels,
     advanced_custom: advancedCustom,
+    volc_speech_default_tts_speaker: volcSpeechDefaultTTSSpeaker,
+    volc_speech_asr_hotword_table_id: volcSpeechASRHotwordTableID,
     plugin_config: pluginConfig,
     plugin_routes: pluginRoutes,
     plugin_config_draft: null,
@@ -804,6 +816,21 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   } else {
     delete settingsObj.aws_key_type
     delete settingsObj.aws_api_type
+  }
+
+  if (
+    formData.type === 45 &&
+    (formData.volc_speech_default_tts_speaker?.trim() ||
+      formData.volc_speech_asr_hotword_table_id?.trim())
+  ) {
+    settingsObj.volc_speech = {
+      default_tts_speaker:
+        formData.volc_speech_default_tts_speaker?.trim() || undefined,
+      asr_hotword_table_id:
+        formData.volc_speech_asr_hotword_table_id?.trim() || undefined,
+    }
+  } else if ('volc_speech' in settingsObj) {
+    delete settingsObj.volc_speech
   }
 
   // Field passthrough controls:

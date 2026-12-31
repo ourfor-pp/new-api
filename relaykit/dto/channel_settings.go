@@ -147,14 +147,19 @@ type ChannelOtherSettings struct {
 	// ToolLossPolicy is a channel-level opt-in for request-phase conversion
 	// rejection. Empty follows the default allow policy. Accepted values:
 	// "", "allow", "safe", "strict".
-	ToolLossPolicy string `json:"tool_loss_policy,omitempty"`
-	// PluginConfig is the config a type-61 channel gives its plugin, checked
-	// against the plugin's meta.channelConfig when the channel is saved.
+	ToolLossPolicy string            `json:"tool_loss_policy,omitempty"`
+	VolcSpeech     *VolcSpeechConfig `json:"volc_speech,omitempty"`
+	// PluginConfig is validated against the bound plugin's channelConfig.
 	PluginConfig json.RawMessage `json:"plugin_config,omitempty"`
 	// PluginRoutes switches relay routes of a type-61 channel's plugin on or
 	// off, keyed by route (see pluginkit.RelayRouteKey). Only entries that
 	// differ from the route's default are kept.
 	PluginRoutes map[string]bool `json:"plugin_routes,omitempty"`
+}
+
+type VolcSpeechConfig struct {
+	DefaultTTSSpeaker string `json:"default_tts_speaker,omitempty"`
+	ASRHotwordTableID string `json:"asr_hotword_table_id,omitempty"`
 }
 
 func (s *ChannelOtherSettings) IsOpenRouterEnterprise() bool {
