@@ -162,6 +162,27 @@ func TestStatsQualityDatabaseMatrix(t *testing.T) {
 			q.ID = "incomplete"
 			_, err = QueryStats(t.Context(), access, StatsRequest{Scope: "self", Queries: []StatsQuery{q}})
 			require.ErrorIs(t, err, ErrStatsCoverage)
+			// A rollback within one pending batch must not re-certify old
+			// samples when the clock passes through their seconds again.
+			replay := qualityCollector{db: db}
+			start := base + 5000
+			require.NoError(t, replay.persist([]StatsQualityEvent{
+				{StatsQualityDimensions: dim, RequestID: "old", ObservedAt: start + 70, Outcome: "failure"},
+			}, statsQualityWindow{Since: start, Until: start + 100}))
+			replay.flushBatch([]StatsQualityEvent{
+				{StatsQualityDimensions: dim, RequestID: "late", ObservedAt: start + 120, Outcome: "failure"},
+				{StatsQualityDimensions: dim, RequestID: "reused", ObservedAt: start + 60, Outcome: "failure"},
+			}, false, start+80)
+			replay.flushBatch(nil, true, start+110)
+			replay.flushBatch([]StatsQualityEvent{
+				{StatsQualityDimensions: dim, RequestID: "after", ObservedAt: start + 121, Outcome: "success"},
+			}, false, start+150)
+			q.Range = StatsRange{Start: start, End: start + 150}
+			page = query(q)
+			assert.Equal(t, []StatsRange{{Start: start + 60, End: start + 121}}, page["coverage"].(StatsCoverage).MissingRanges)
+			assert.Equal(t, "1", page["total"].(map[string]any)["request_count"])
+			assert.Equal(t, "0", page["total"].(map[string]any)["failure_count"])
+			q.Range = StatsRange{Start: base + 3600, End: base + 4000}
 			// The old wall clock confirmed a future interval. A flush after
 			// rewind must keep past coverage and revoke the overlapping tail.
 			future := time.Now().Unix() + 3600
@@ -229,6 +250,10 @@ func TestStatsQualityRetentionAfterDisable(t *testing.T) {
 	assert.Equal(t, []statsQualityWindow{worker.window}, windows)
 	// Reconcile a future watermark on restart before the first timer tick.
 	require.NoError(t, db.Create(&statsQualityWindow{Since: now - 60, Until: now + 3600}).Error)
+	// An unconfirmed last batch can be newer than the last watermark.
+	require.NoError(t, worker.persist([]StatsQualityEvent{
+		{RequestID: "future", ObservedAt: now + 3605, Outcome: "failure"},
+	}, worker.window))
 	t.Setenv("STATS_QUALITY_ENABLED", "true")
 	stop = StartStatsQuality()
 	t.Cleanup(stop)
@@ -237,6 +262,21 @@ func TestStatsQualityRetentionAfterDisable(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "unavailable", coverage.Status)
 	stop()
+	t.Setenv("STATS_QUALITY_ENABLED", "false")
+	stop = StartStatsQuality()
+	stop()
+	// After detail ages out the surviving hourly counters still contain
+	// the old event. A second restart must honor the durable boundary.
+	require.NoError(t, db.Where("request_id = ?", "future").Delete(&StatsQualityEvent{}).Error)
+	t.Setenv("STATS_QUALITY_ENABLED", "true")
+	stop = StartStatsQuality()
+	resumed := qualityWriter.Load()
+	stop()
+	require.NotNil(t, resumed)
+	resumed.flushBatch(nil, false, now+3700)
+	var restored statsQualityWindow
+	require.NoError(t, db.Where("until = ? AND until > since", now+3700).First(&restored).Error)
+	assert.Equal(t, now+3606, restored.Since)
 	t.Setenv("STATS_QUALITY_ENABLED", "false")
 
 	// A partial restore still needs to expire the surviving request IDs.

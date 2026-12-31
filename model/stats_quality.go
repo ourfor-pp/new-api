@@ -69,6 +69,7 @@ type statsQualityHour struct {
 // A window is extended in the same transaction as the data it covers. A
 // restart, failed write or queue overflow breaks the interval. Boundaries
 // exclude the uncertain second at either end. Scope is a single gateway.
+// An empty window (Since == Until) persists a clock rewind's resume boundary.
 type statsQualityWindow struct {
 	ID    int64 `gorm:"primaryKey"`
 	Since int64
@@ -128,6 +129,7 @@ type qualityCollector struct {
 	done      chan struct{}
 	db        *gorm.DB
 	window    statsQualityWindow
+	lastFlush int64
 	trimAt    int64 // uncommitted end of coverage after a clock rewind
 	prunedAt  atomic.Int64
 	retention [3]qualityRetentionTarget
@@ -169,20 +171,28 @@ func StartStatsQuality() func() {
 	}
 	if collect {
 		// Reconcile a previous process's clock before exposing its windows.
-		var last int64
+		var last, observed int64
 		if err := s.db.Model(&statsQualityWindow{}).Select("COALESCE(MAX(until),0)").Scan(&last).Error; err != nil {
 			common.SysError(common.LogText("Could not read statistics quality coverage: %v", err))
 			return func() {}
 		}
-		if now := time.Now().Unix(); last > now {
-			s.trimAt = now
-			s.prunedAt.Store(last)
-			if err := s.persist(nil, statsQualityWindow{}); err != nil {
+		// A crash can leave committed samples beyond the last heartbeat.
+		// Their seconds cannot be certified again after the clock rewinds.
+		if err := s.db.Model(&StatsQualityEvent{}).Select("COALESCE(MAX(observed_at),0)").Scan(&observed).Error; err != nil {
+			common.SysError(common.LogText("Could not read statistics quality coverage: %v", err))
+			return func() {}
+		}
+		s.lastFlush = time.Now().Unix()
+		s.window.Since = max(s.lastFlush+1, last, observed+1)
+		if max(last, observed) > s.lastFlush {
+			s.trimAt = s.lastFlush
+			s.prunedAt.Store(max(last, observed))
+			if err := s.persist(nil, s.window); err != nil {
 				common.SysError(common.LogText("Could not reconcile statistics quality coverage: %v", err))
 				return func() {}
 			}
 		}
-		s.window.Since = time.Now().Unix() + 1
+		s.window.Since = max(s.window.Since, time.Now().Unix()+1)
 		s.wake = make(chan struct{}, 1)
 		if !qualityWriter.CompareAndSwap(nil, s) {
 			return func() {}
@@ -270,14 +280,31 @@ func (s *qualityCollector) flush() {
 	events, dropped, now := s.pending, s.dropped, time.Now().Unix()
 	s.pending, s.dropped = nil, false
 	s.mu.Unlock()
-	if now < max(s.window.Until, s.window.Since-1) {
-		if s.trimAt == 0 || now < s.trimAt {
-			s.trimAt = now
+	s.flushBatch(events, dropped, now)
+}
+
+func (s *qualityCollector) flushBatch(events []StatsQualityEvent, dropped bool, now int64) {
+	// Observe the queue in arrival order. A rewind can occur within one
+	// batch, even if the clock has caught up by the time we flush it.
+	previous := max(s.lastFlush, s.window.Until)
+	resume := s.window.Since
+	for i := range len(events) + 1 {
+		at := now
+		if i < len(events) {
+			at = events[i].ObservedAt
 		}
-		dropped = true
+		if at < previous {
+			if s.trimAt == 0 || at < s.trimAt {
+				s.trimAt = at
+			}
+			resume = max(resume, previous+1)
+			dropped = true
+		}
+		previous = at
 	}
+	s.lastFlush = now
 	if dropped {
-		s.window = statsQualityWindow{Since: now + 1}
+		s.window = statsQualityWindow{Since: max(resume, now+1)}
 	}
 	// Bound the write lock of each transaction. Only the last batch may
 	// advance the watermark, even if a process exits between batches.
@@ -292,7 +319,7 @@ func (s *qualityCollector) flush() {
 			return
 		}
 		if err := s.persist(batch, next); err != nil {
-			s.window = statsQualityWindow{Since: now + 1}
+			s.window = statsQualityWindow{Since: max(s.window.Since, now+1)}
 			common.SysError(common.LogText("Statistics quality batch failed, leaving a coverage gap: %s", err.Error()))
 			return
 		}
@@ -318,7 +345,13 @@ func (s *qualityCollector) persist(events []StatsQualityEvent, next statsQuality
 			// Revoke only the suffix whose timestamps could now be reused.
 			// Keep the cutoff until commit, including across failed flushes.
 			if s.trimAt != 0 {
-				if err := tx.Model(&statsQualityWindow{}).Where("until > ?", s.trimAt).Update("until", s.trimAt).Error; err != nil {
+				if err := tx.Model(&statsQualityWindow{}).Where("until > since AND until > ?", s.trimAt).Update("until", s.trimAt).Error; err != nil {
+					return err
+				}
+				// Keep the ambiguous interval excluded across another restart,
+				// including when the superseded detail has already expired.
+				fence := statsQualityWindow{Since: window.Since, Until: window.Since}
+				if err := tx.Where("until = ? AND since = ?", fence.Until, fence.Since).FirstOrCreate(&fence).Error; err != nil {
 					return err
 				}
 			}

@@ -228,7 +228,7 @@ func (a *qualityCounters) measures(metrics []string, seconds int64) map[string]a
 func qualityCoverage(tx *gorm.DB, r StatsRange) (StatsCoverage, error) {
 	out := StatsCoverage{RequestedStart: r.Start, RequestedEnd: r.End, DefinitionVersion: 1, Basis: "observed_relay_quality", MissingRanges: []StatsRange{}, Status: "complete"}
 	var windows []statsQualityWindow
-	if err := tx.Where("until > ? AND since < ?", r.Start, r.End).Order("since").Limit(1001).Find(&windows).Error; err != nil {
+	if err := tx.Where("until > since AND until > ? AND since < ?", r.Start, r.End).Order("since").Limit(1001).Find(&windows).Error; err != nil {
 		return out, err
 	}
 	if len(windows) > 1000 {
