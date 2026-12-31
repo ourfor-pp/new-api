@@ -117,6 +117,11 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 					reserved, e := TryReserveTokenQuota(current.Id, current.Key, 10, false)
 					require.NoError(t, e)
 					require.True(t, reserved)
+					// Neither reading an overview nor starting a purchase should
+					// be necessary to persist the reservation.
+					require.NoError(t, db.First(&current, current.Id).Error)
+					assert.Equal(t, 90, current.RemainQuota)
+					assert.Equal(t, 40, current.UsedQuota)
 					if tc.cold {
 						require.NoError(t, common.RDB.Del(ctx, getTokenCacheKey(current.Key)).Err())
 					}
@@ -130,6 +135,8 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 					require.NoError(t, e)
 					require.True(t, created)
 					require.Equal(t, "completed", op.Status)
+					assert.EqualValues(t, 90, op.DBBeforeQuota)
+					assert.EqualValues(t, 190, op.DBAfterQuota)
 					replay, created, e := CreateTokenCredit(ctx, 7, current.Id, input)
 					require.NoError(t, e)
 					require.False(t, created)
@@ -210,7 +217,6 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 					for err := range failures {
 						require.NoError(t, err)
 					}
-					batchUpdate()
 					require.NoError(t, db.First(&current, current.Id).Error)
 					require.Equal(t, 362, current.RemainQuota)
 					require.Equal(t, 48, current.UsedQuota)
@@ -234,15 +240,30 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 						require.Equal(t, "cache_pending", uncertain.Status)
 						require.NoError(t, db.First(&current, current.Id).Error)
 						require.Equal(t, 379, current.RemainQuota)
+						// Consumption during the outage is a separate committed
+						// change. Reconciliation must not replay either delta.
+						require.NoError(t, DecreaseTokenQuota(current.Id, current.Key, 9))
 						redisFailure("")
+						snapshots, err := ReadTokenSnapshots(ctx, 7, []int{current.Id})
+						require.NoError(t, err)
+						require.Len(t, snapshots.Items, 1)
+						assert.EqualValues(t, 370, snapshots.Items[0].RemainQuota)
+						assert.EqualValues(t, 57, snapshots.Items[0].UsedQuota)
+						overview, err := ReadTokenUsageOverview(ctx, 7, current.Id)
+						require.NoError(t, err)
+						assert.EqualValues(t, 370, overview.TotalAvailable)
+						assert.EqualValues(t, 57, overview.TotalUsed)
+						loaded, err := GetTokenByKey(current.Key, false)
+						require.NoError(t, err)
+						assert.Equal(t, 370, loaded.RemainQuota)
 						recovered, created, err := CreateTokenCredit(ctx, 7, current.Id, input)
 						require.NoError(t, err)
 						require.False(t, created)
 						require.Equal(t, "completed", recovered.Status)
 						cached, err = cacheGetTokenByKey(current.Key)
 						require.NoError(t, err)
-						require.Equal(t, 379, cached.RemainQuota)
-						require.Equal(t, 48, cached.UsedQuota)
+						assert.Equal(t, 370, cached.RemainQuota)
+						assert.Equal(t, 57, cached.UsedQuota)
 					}
 
 					// 管理端的加扣、并发消费与属性更新共用令牌同步边界。
@@ -268,7 +289,6 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 					for err := range debitErrors {
 						require.NoError(t, err)
 					}
-					batchUpdate()
 					require.NoError(t, db.First(&managed, managed.Id).Error)
 					require.Equal(t, 72, managed.RemainQuota)
 					require.Equal(t, 38, managed.UsedQuota)
@@ -332,6 +352,108 @@ func TestTokenCreditDatabaseMatrix(t *testing.T) {
 
 				})
 			}
+			t.Run("quota_changes_survive_stale_cache_and_edits", func(t *testing.T) {
+				resetBatchUpdateTestState(t)
+				common.BatchUpdateEnabled = true
+				useUserCacheMiniRedis(t)
+				item := Token{UserId: 7, Name: "before", Key: "quota-changes", RemainQuota: 100, ExpiredTime: -1}
+				require.NoError(t, db.Create(&item).Error)
+				_, err := GetTokenByKey(item.Key, false)
+				require.NoError(t, err)
+				original, err := common.RDB.HGetAll(t.Context(), getTokenCacheKey(item.Key)).Result()
+				require.NoError(t, err)
+				require.NoError(t, DecreaseTokenQuota(item.Id, item.Key, 25))
+				require.NoError(t, IncreaseTokenQuota(item.Id, item.Key, 5))
+				var stored Token
+				require.NoError(t, db.First(&stored, item.Id).Error)
+				assert.Equal(t, 80, stored.RemainQuota)
+				assert.Equal(t, 20, stored.UsedQuota)
+				// Restore an older, otherwise intact Redis hash. A hot read must
+				// repair the balance without waiting for expiry or a batch flush.
+				require.NoError(t, common.RDB.HSet(t.Context(), getTokenCacheKey(item.Key), original).Err())
+				loaded, err := GetTokenByKey(item.Key, false)
+				require.NoError(t, err)
+				assert.Equal(t, 80, loaded.RemainQuota)
+				cached, err := cacheGetTokenByKey(item.Key)
+				require.NoError(t, err)
+				assert.Equal(t, 20, cached.UsedQuota)
+
+				before, limited := 100, false
+				item.Name, item.UnlimitedQuota = "renamed", true
+				require.NoError(t, item.UpdateWithQuotaCheck(true, nil, nil))
+				assert.Equal(t, 80, item.RemainQuota)
+				assert.False(t, item.UnlimitedQuota)
+				item.Name, item.RemainQuota = "conflicting", 140
+				require.ErrorIs(t, item.UpdateWithQuotaCheck(false, &before, &limited), ErrTokenQuotaConflict)
+				before, limited = 80, true
+				require.ErrorIs(t, item.UpdateWithQuotaCheck(false, &before, &limited), ErrTokenQuotaConflict)
+				batchUpdate()
+				require.NoError(t, db.First(&stored, item.Id).Error)
+				assert.Equal(t, "renamed", stored.Name)
+				assert.Equal(t, 80, stored.RemainQuota)
+				assert.Equal(t, 20, stored.UsedQuota)
+				limited = false
+				require.NoError(t, item.UpdateWithQuotaCheck(false, &before, &limited))
+				require.NoError(t, db.First(&stored, item.Id).Error)
+				assert.Equal(t, 140, stored.RemainQuota)
+				assert.Equal(t, 20, stored.UsedQuota)
+			})
+			t.Run("restart_with_persisted_redis", func(t *testing.T) {
+				useUserCacheMiniRedis(t)
+				spent := Token{UserId: 7, Key: "restart-spent", Status: common.TokenStatusEnabled, RemainQuota: 80, ExpiredTime: -1}
+				refilled := Token{UserId: 7, Key: "restart-refilled", Status: common.TokenStatusEnabled, ExpiredTime: -1}
+				for _, item := range []*Token{&spent, &refilled} {
+					require.NoError(t, db.Create(item).Error)
+					_, err := GetTokenByKey(item.Key, false)
+					require.NoError(t, err)
+					_, err = cacheGetTokenByKey(item.Key)
+					require.NoError(t, err)
+				}
+				// A process can stop between SQL commit and publication to Redis.
+				require.NoError(t, db.Model(&spent).Updates(map[string]any{"remain_quota": 0, "used_quota": 80}).Error)
+				require.NoError(t, db.Model(&refilled).Update("remain_quota", 25).Error)
+				previous := tokenCacheEpoch
+				t.Cleanup(func() { tokenCacheEpoch = previous })
+				tokenCacheEpoch = common.GetUUID()
+				_, err := ValidateUserToken(spent.Key)
+				require.ErrorIs(t, err, ErrTokenInvalid)
+				cached, err := cacheGetTokenByKey(spent.Key)
+				require.NoError(t, err)
+				assert.Zero(t, cached.RemainQuota)
+				assert.Equal(t, 80, cached.UsedQuota)
+				available, err := ValidateUserToken(refilled.Key)
+				require.NoError(t, err)
+				assert.Equal(t, 25, available.RemainQuota)
+				cached, err = cacheGetTokenByKey(refilled.Key)
+				require.NoError(t, err)
+				assert.Equal(t, 25, cached.RemainQuota)
+			})
+			t.Run("metadata_changes_reject_stale_redis", func(t *testing.T) {
+				server := useUserCacheMiniRedis(t)
+				expired := Token{UserId: 7, Key: "metadata-expired", RemainQuota: 80, ExpiredTime: -1}
+				deleted := Token{UserId: 7, Key: "metadata-deleted", RemainQuota: 60, ExpiredTime: -1}
+				for _, item := range []*Token{&expired, &deleted} {
+					require.NoError(t, db.Create(item).Error)
+					_, err := ValidateUserToken(item.Key)
+					require.NoError(t, err)
+				}
+				stale, err := common.RDB.HGetAll(t.Context(), getTokenCacheKey(expired.Key)).Result()
+				require.NoError(t, err)
+				expiry := common.GetTimestamp() - 1
+				require.NoError(t, PatchTokenAttributes(t.Context(), 7, expired.Id, TokenAttributesInput{
+					ExpectedTokenFingerprint: fmt.Sprintf("%x", sha256.Sum256([]byte(expired.Key))), ExpiredTime: &expiry,
+				}))
+				require.NoError(t, common.RDB.HSet(t.Context(), getTokenCacheKey(expired.Key), stale).Err())
+				server.SetError("ERR simulated outage")
+				n, err := BatchDeleteTokens([]int{deleted.Id}, 7)
+				require.NoError(t, err)
+				require.Equal(t, 1, n)
+				server.SetError("")
+				for _, key := range []string{expired.Key, deleted.Key} {
+					_, err = ValidateUserToken(key)
+					assert.ErrorIs(t, err, ErrTokenInvalid)
+				}
+			})
 			t.Run("deleted_credit_rejects_delayed_cache", func(t *testing.T) {
 				resetBatchUpdateTestState(t)
 				common.BatchUpdateEnabled = false

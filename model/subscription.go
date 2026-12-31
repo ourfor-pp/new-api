@@ -850,9 +850,7 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 	}
 
 	if chargedQuota > 0 {
-		if err := cacheDecrUserQuota(userId, int64(chargedQuota)); err != nil {
-			common.SysLog(common.LogText("failed to decrease user quota cache after subscription balance purchase: %s", err.Error()))
-		}
+		syncWalletQuotaCache(userId)
 	}
 	if upgradeGroup != "" {
 		refreshSubscriptionUserGroupCache(userId, common.LogText("subscription balance purchase"))
@@ -1427,6 +1425,16 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.
 func RefundSubscriptionPreConsume(requestId string) error {
+	return refundSubscriptionPreConsume(requestId, nil, 0)
+}
+
+// RefundSubscriptionReservation releases the initial and additional holds
+// under one refund marker. A quota reset has already released old holds.
+func RefundSubscriptionReservation(requestID string, resetVersion, extra int64) error {
+	return refundSubscriptionPreConsume(requestID, &resetVersion, extra)
+}
+
+func refundSubscriptionPreConsume(requestId string, resetVersion *int64, extra int64) error {
 	if strings.TrimSpace(requestId) == "" {
 		return errors.New("requestId is empty")
 	}
@@ -1441,11 +1449,14 @@ func RefundSubscriptionPreConsume(requestId string) error {
 		}
 		// The usage change and refund marker must commit together. A second
 		// transaction would also wait on our own SQLite write lock.
-		if record.PreConsumed > 0 {
+		if record.PreConsumed < 0 || extra < 0 || extra > math.MaxInt64-record.PreConsumed {
+			return errors.New("invalid subscription reservation amount")
+		}
+		if amount := record.PreConsumed + extra; amount > 0 {
 			if record.UserSubscriptionId <= 0 {
 				return errors.New("invalid userSubscriptionId")
 			}
-			if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed); err != nil {
+			if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -amount, resetVersion); err != nil {
 				return err
 			}
 		}
@@ -1551,14 +1562,31 @@ func PostConsumeSubscriptionQuota(userSubscriptionId int, delta int64, token *Se
 		return nil
 	}
 	return settleQuota(delta, token, 0, nil, func(tx *gorm.DB) error {
-		return postConsumeUserSubscriptionDeltaTx(tx, userSubscriptionId, delta)
+		return postConsumeUserSubscriptionDeltaTx(tx, userSubscriptionId, delta, nil)
 	})
 }
 
-func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, delta int64) error {
+// AdjustSubscriptionReservation extends or rolls back a hold before submission.
+// A single request cannot reserve against two different quota periods.
+func AdjustSubscriptionReservation(userSubscriptionID int, resetVersion, delta int64) error {
+	return settlementTransaction(func(tx *gorm.DB) error {
+		return postConsumeUserSubscriptionDeltaTx(tx, userSubscriptionID, delta, &resetVersion)
+	})
+}
+
+func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, delta int64, resetVersion *int64) error {
 	var sub UserSubscription
 	if err := lockForUpdate(tx).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
 		return err
+	}
+	if resetVersion != nil && sub.QuotaResetVersion != *resetVersion {
+		if delta > 0 {
+			return errors.New("subscription quota period changed during reservation")
+		}
+		return nil
+	}
+	if delta > 0 && sub.AmountUsed > math.MaxInt64-delta {
+		return errors.New("subscription usage exceeds quota limit")
 	}
 	newUsed := max(sub.AmountUsed+delta, 0)
 	if sub.AmountTotal > 0 && newUsed > sub.AmountTotal {
@@ -1581,6 +1609,16 @@ func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied i
 // SettleSubscriptionQuota caps the plan charge but accounts for the full
 // request on the token, in the same transaction.
 func SettleSubscriptionQuota(userSubscriptionId int, delta int64, token *SettlementToken) (applied int64, err error) {
+	return settleSubscriptionQuota(userSubscriptionId, delta, token, nil)
+}
+
+// SettleSubscriptionReservation keeps a refund in the period that owned the
+// reservation. The token still receives the full adjustment after a reset.
+func SettleSubscriptionReservation(userSubscriptionID int, resetVersion, delta int64, token *SettlementToken) (int64, error) {
+	return settleSubscriptionQuota(userSubscriptionID, delta, token, &resetVersion)
+}
+
+func settleSubscriptionQuota(userSubscriptionId int, delta int64, token *SettlementToken, resetVersion *int64) (applied int64, err error) {
 	if userSubscriptionId <= 0 {
 		return 0, errors.New("invalid userSubscriptionId")
 	}
@@ -1594,18 +1632,9 @@ func SettleSubscriptionQuota(userSubscriptionId int, delta int64, token *Settlem
 			First(&sub).Error; err != nil {
 			return err
 		}
-		charge := delta
-		if charge > 0 {
-			limit := int64(math.MaxInt64)
-			if sub.AmountTotal > 0 {
-				limit = sub.AmountTotal
-			}
-			charge = min(charge, max(limit-max(sub.AmountUsed, 0), 0))
-		}
-		newUsed := max(sub.AmountUsed+charge, 0)
-		applied = newUsed - sub.AmountUsed
-		sub.AmountUsed = newUsed
-		return tx.Save(&sub).Error
+		var updateErr error
+		applied, updateErr = settleSubscriptionDeltaTx(tx, &sub, delta, resetVersion)
+		return updateErr
 	})
 	if err != nil {
 		return 0, err
@@ -1614,4 +1643,25 @@ func SettleSubscriptionQuota(userSubscriptionId int, delta int64, token *Settlem
 		common.SysLog(common.LogText("subscription %d exhausted at settlement, %d quota of the final delta uncovered", userSubscriptionId, delta-applied))
 	}
 	return applied, nil
+}
+
+// The caller locks the subscription in the same transaction as the token
+// adjustment. A reset has already cleared reservations from earlier periods.
+func settleSubscriptionDeltaTx(tx *gorm.DB, sub *UserSubscription, delta int64, resetVersion *int64) (int64, error) {
+	if delta < 0 && resetVersion != nil && sub.QuotaResetVersion != *resetVersion {
+		return 0, nil
+	}
+	if delta > 0 {
+		limit := int64(math.MaxInt64)
+		if sub.AmountTotal > 0 {
+			limit = sub.AmountTotal
+		}
+		delta = min(delta, max(limit-max(sub.AmountUsed, 0), 0))
+	}
+	previous := sub.AmountUsed
+	sub.AmountUsed = max(previous+delta, 0)
+	if err := tx.Save(sub).Error; err != nil {
+		return 0, err
+	}
+	return sub.AmountUsed - previous, nil
 }

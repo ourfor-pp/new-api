@@ -56,31 +56,6 @@ func ReadTokenSnapshots(ctx context.Context, owner int, ids []int) (TokenSnapsho
 			result.MissingIDs = append(result.MissingIDs, id)
 			continue
 		}
-		if common.RedisEnabled || common.BatchUpdateEnabled {
-			// 热缓存直接给出当前余额，避免每个目标都重新读库或强制结转消费。
-			hit := false
-			if common.RedisEnabled {
-				barrier := tokenQuotaBarrier(id)
-				barrier.Lock()
-				cached, err := cacheGetTokenByKey(token.Key)
-				if err == nil && cached.Id == id && cached.UserId == owner {
-					token = *cached
-					hit = true
-				}
-				barrier.Unlock()
-			}
-			if !hit {
-				current, err := readCurrentTokenSnapshot(ctx, owner, id)
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					result.MissingIDs = append(result.MissingIDs, id)
-					continue
-				}
-				if err != nil {
-					return result, err
-				}
-				token = current
-			}
-		}
 		result.Items = append(result.Items, TokenSnapshot{TokenUsageIdentity: tokenUsageIdentity(&token), Name: token.Name, Status: token.Status, ExpiredTime: token.ExpiredTime, AccessedTime: token.AccessedTime, RemainQuota: int64(token.RemainQuota), UsedQuota: int64(token.UsedQuota), UnlimitedQuota: token.UnlimitedQuota, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano)})
 	}
 

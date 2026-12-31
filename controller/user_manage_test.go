@@ -467,6 +467,8 @@ func TestManageUserQuotaTargetsAndWalletBounds(t *testing.T) {
 
 func TestManageUserQuotaMiddlewareKeepsOneOperationPerRequest(t *testing.T) {
 	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
 	pat := "quota-middleware-test-token"
 	operator := model.User{Id: 9999, Username: "root-operator", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AccessToken: &pat, Quota: 1000}
 	require.NoError(t, db.Create(&operator).Error)
@@ -575,13 +577,13 @@ func TestManageUserQuotaConcurrentSnapshots(t *testing.T) {
 
 func TestManageUserQuotaCacheUsesCommittedIntegerDifference(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode                               string
-		before, cached, value, after, wantCached int
-		failUpdate, failCache, missingCache      bool
+		name, mode                                         string
+		before, reserved, cached, value, after, wantCached int
+		failUpdate, failCache, missingCache                bool
 	}{
-		{name: "add_preserves_reservations", mode: "add", before: 1000, cached: 900, value: 500, after: 1500, wantCached: 1400},
-		{name: "subtract_preserves_reservations", mode: "subtract", before: 1000, cached: 900, value: 500, after: 500, wantCached: 400},
-		{name: "override_preserves_reservations", mode: "override", before: 1000, cached: 900, value: 2000, after: 2000, wantCached: 1900},
+		{name: "add_preserves_reservations", mode: "add", before: 1000, reserved: 100, cached: 1000, value: 500, after: 1400, wantCached: 1400},
+		{name: "subtract_preserves_reservations", mode: "subtract", before: 1000, reserved: 100, cached: 800, value: 500, after: 400, wantCached: 400},
+		{name: "override_replaces_committed_balance", mode: "override", before: 1000, reserved: 100, cached: 900, value: 2000, after: 2000, wantCached: 2000},
 		{name: "large_odd_difference", mode: "override", before: common.MaxWalletQuota - 1, cached: common.MaxWalletQuota - 1, value: -common.MaxWalletQuota, after: -common.MaxWalletQuota, wantCached: -common.MaxWalletQuota},
 		{name: "rollback_does_not_change_cache", mode: "subtract", before: 1000, cached: 900, value: 500, after: 1000, wantCached: 900, failUpdate: true},
 		{name: "cache_error_keeps_committed_change", mode: "add", before: 1000, value: 500, after: 1500, failCache: true},
@@ -611,6 +613,13 @@ func TestManageUserQuotaCacheUsesCommittedIntegerDifference(t *testing.T) {
 				}
 			}
 			require.NotEmpty(t, quotaKey)
+			if tc.reserved > 0 {
+				ok, err := model.TryReserveUserQuota(user.Id, tc.reserved)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, strconv.Itoa(tc.before-tc.reserved), server.HGet(quotaKey, "Quota"))
+			}
+			// An outdated cache must not reapply or erase an earlier reservation.
 			server.HSet(quotaKey, "Quota", strconv.Itoa(tc.cached))
 			if tc.missingCache {
 				server.Del(quotaKey)

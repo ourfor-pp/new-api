@@ -80,6 +80,7 @@ type SubscriptionFunding struct {
 	subscriptionId    int
 	quotaResetVersion int64
 	preConsumed       int64
+	extraReserved     int64
 	settledDelta      int64
 	// 以下字段在 PreConsume 成功后填充，供 RelayInfo 同步使用
 	AmountTotal     int64
@@ -110,7 +111,7 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 }
 
 func (s *SubscriptionFunding) Settle(delta int, token *model.SettlementToken) error {
-	applied, err := model.SettleSubscriptionQuota(s.subscriptionId, int64(delta), token)
+	applied, err := model.SettleSubscriptionReservation(s.subscriptionId, s.quotaResetVersion, int64(delta), token)
 	if err != nil {
 		return err
 	}
@@ -123,7 +124,7 @@ func (s *SubscriptionFunding) Refund() error {
 		return nil
 	}
 	return refundWithRetry(func() error {
-		return model.RefundSubscriptionPreConsume(s.requestId)
+		return model.RefundSubscriptionReservation(s.requestId, s.quotaResetVersion, s.extraReserved)
 	})
 }
 

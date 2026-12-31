@@ -1,8 +1,10 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -87,7 +89,7 @@ func populateUserCache(user User) error {
 }
 
 // updateUserCache refreshes non-quota user cache fields.
-// Quota is maintained by atomic quota delta paths and must not be overwritten
+// Quota is refreshed after committed changes and must not be overwritten
 // by stale user snapshots from profile/settings updates.
 func updateUserCache(user User) error {
 	if !common.RedisEnabled {
@@ -153,31 +155,43 @@ func cacheGetUserBase(userId int) (*UserBase, error) {
 	return &userCache, nil
 }
 
-// Add atomic quota operations using hash fields.
-// 通过守卫式 Lua 脚本执行：哈希不存在时直接跳过（下次读取会从数据库水合），
-// 不会像裸 HINCRBY 那样创建只含 Quota 字段的残缺哈希。
-func cacheIncrUserQuota(userId int, delta int64) error {
+// Serialize only the post-commit read and publication. Writers never hold
+// a database transaction while waiting for Redis or another publisher.
+var walletCacheLocks [256]sync.Mutex
+
+func syncWalletQuotaCache(id int) {
 	if !common.RedisEnabled {
-		return nil
+		return
 	}
-	_, err := cacheApplyUserQuotaDelta(userId, delta)
-	return err
+	lock := &walletCacheLocks[uint(id)%uint(len(walletCacheLocks))]
+	lock.Lock()
+	defer lock.Unlock()
+	quota, err := GetUserQuota(id, true)
+	if err == nil {
+		// Never create a partial user hash. Preserve the authorization fields
+		// and expiry of a live entry, including on concurrent profile edits.
+		const script = `
+if redis.call('HGET', KEYS[1], 'Id') ~= ARGV[1] or redis.call('HGET', KEYS[1], 'CacheSchema') ~= ARGV[2] then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'Quota', ARGV[3])
+return 1`
+		var updated int
+		updated, err = common.RDB.Eval(context.Background(), script, []string{getUserCacheKey(id)}, id, userCacheSchemaVersion, quota).Int()
+		if err == nil && updated == 0 {
+			_, err = GetUserCache(id)
+		}
+	}
+	if err != nil {
+		common.SysError(common.LogText("failed to sync settlement for user %d: %s", id, err))
+	}
 }
 
-func cacheDecrUserQuota(userId int, delta int64) error {
-	return cacheIncrUserQuota(userId, -delta)
-}
-
-// syncCreditUserQuotaCache 在授信事务（充值/兑换等）提交后同步把增量补进缓存
-// 余额。预扣以缓存值为准（存在期间），授信不能绕过它，否则新到账的额度在
-// 缓存过期前不可用；缓存未命中无需处理，下次读取会从已提交的数据库余额水合。
-func syncCreditUserQuotaCache(userId int, quota int, operation string) {
+func syncCreditUserQuotaCache(userId, quota int) {
 	if quota <= 0 {
 		return
 	}
-	if err := cacheIncrUserQuota(userId, int64(quota)); err != nil {
-		common.SysLog(common.LogText("failed to sync %s credit to user quota cache: %s", operation, err.Error()))
-	}
+	syncWalletQuotaCache(userId)
 	rearmWalletQuotaReminderIfRecovered(userId)
 }
 
@@ -188,14 +202,6 @@ func getUserGroupCache(userId int) (string, error) {
 		return "", err
 	}
 	return cache.Group, nil
-}
-
-func getUserQuotaCache(userId int) (int, error) {
-	cache, err := GetUserCache(userId)
-	if err != nil {
-		return 0, err
-	}
-	return cache.Quota, nil
 }
 
 func getUserNameCache(userId int) (string, error) {

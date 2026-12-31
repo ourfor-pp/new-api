@@ -39,9 +39,6 @@ func PatchTokenAttributes(ctx context.Context, owner, id int, input TokenAttribu
 	barrier := tokenQuotaBarrier(id)
 	barrier.Lock()
 	defer barrier.Unlock()
-	if err := flushTokenQuotaBatch(id); err != nil {
-		return err
-	}
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var token Token
 		if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", id, owner).First(&token).Error; err != nil {
@@ -53,6 +50,7 @@ func PatchTokenAttributes(ctx context.Context, owner, id int, input TokenAttribu
 		if err := invalidateTokenCacheForMutation(token.Key); err != nil {
 			return err
 		}
+		barrier.version.Add(1)
 		return tx.Model(&Token{}).Where("id = ? AND user_id = ?", id, owner).Updates(updates).Error
 	})
 }

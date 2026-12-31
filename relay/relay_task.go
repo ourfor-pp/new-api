@@ -629,6 +629,10 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	if channelModel.Type != constant.ChannelTypeVertexAi && channelModel.Type != constant.ChannelTypeGemini {
 		return nil
 	}
+	// Failed tasks can already be refunded. Never poll them back into service.
+	if task.RefundPending || task.Status == model.TaskStatusFailure {
+		return realtimeVideoResponse(task, isOpenAIVideoAPI, task.Data)
+	}
 
 	baseURL := constant.GetChannelBaseURL(channelModel.Type)
 	if channelModel.GetBaseURL() != "" {
@@ -666,7 +670,18 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	snap := task.Snapshot()
 	status := model.TaskStatus(ti.Status)
 	finished := status == model.TaskStatusSuccess || status == model.TaskStatusFailure
-	if finished && snap.Status != model.TaskStatusSuccess && snap.Status != model.TaskStatusFailure {
+	if snap.Status == model.TaskStatusSuccess {
+		// A fresh signed URL is useful to this caller, but a late provider
+		// response cannot reopen the task or overwrite settlement fields.
+		if status != model.TaskStatusSuccess {
+			return realtimeVideoResponse(task, isOpenAIVideoAPI, task.Data)
+		}
+		if ti.Url == "" {
+			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
+		} else if !strings.HasPrefix(ti.Url, "data:") {
+			task.PrivateData.ResultURL = ti.Url
+		}
+	} else if finished {
 		// Finishing a task settles or refunds it. Let the poller record the
 		// final status, as it does for every other task, so that happens once.
 		upstreamID := task.GetUpstreamTaskID()
@@ -680,13 +695,8 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		if ti.Progress != "" {
 			task.Progress = ti.Progress
 		}
-		if strings.HasPrefix(ti.Url, "data:") {
-			// data: URI — kept in Data, not ResultURL
-		} else if ti.Url != "" {
+		if ti.Url != "" && !strings.HasPrefix(ti.Url, "data:") {
 			task.PrivateData.ResultURL = ti.Url
-		} else if task.Status == model.TaskStatusSuccess {
-			// No URL from adaptor — construct proxy URL using public task ID
-			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
 		}
 
 		if !snap.Equal(task.Snapshot()) {
@@ -694,6 +704,10 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		}
 	}
 
+	return realtimeVideoResponse(task, isOpenAIVideoAPI, body)
+}
+
+func realtimeVideoResponse(task *model.Task, isOpenAIVideoAPI bool, body []byte) []byte {
 	// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理
 	if isOpenAIVideoAPI {
 		return nil

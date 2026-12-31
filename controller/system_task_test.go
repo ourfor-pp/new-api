@@ -71,6 +71,10 @@ func TestAsyncTaskPollSchedulesPendingRefunds(t *testing.T) {
 				Quota: 20, RefundPending: true, PrivateData: model.TaskPrivateData{BillingSource: "wallet"}}
 			require.NoError(t, held.Insert())
 			require.True(t, handler.Enabled())
+			// A damaged record must fail this run without starving later rows.
+			blocked := model.Task{UserId: user.Id + 1, TaskID: "blocked", Status: model.TaskStatusFailure,
+				Quota: 10, RefundPending: true, PrivateData: model.TaskPrivateData{BillingSource: "wallet"}}
+			require.NoError(t, blocked.Insert())
 			job, err := model.CreateSystemTask(handler.Type(), handler.NewPayload(), nil)
 			require.NoError(t, err)
 			claimed, ok, err := model.ClaimSystemTask(job.ID, handler.Type(), "runner", common.GetTimestamp()+60)
@@ -78,7 +82,22 @@ func TestAsyncTaskPollSchedulesPendingRefunds(t *testing.T) {
 			require.True(t, ok)
 			handler.Run(t.Context(), claimed, "runner")
 			require.NoError(t, db.First(job, job.ID).Error)
+			assert.Equal(t, model.SystemTaskStatusFailed, job.Status)
+			require.True(t, handler.Enabled())
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, 100, user.Quota)
+			restored := model.User{Username: "restored", AffCode: "restored", Id: blocked.UserId, Quota: 40}
+			require.NoError(t, db.Create(&restored).Error)
+			job, err = model.CreateSystemTask(handler.Type(), handler.NewPayload(), nil)
+			require.NoError(t, err)
+			claimed, ok, err = model.ClaimSystemTask(job.ID, handler.Type(), "runner", common.GetTimestamp()+60)
+			require.NoError(t, err)
+			require.True(t, ok)
+			handler.Run(t.Context(), claimed, "runner")
+			require.NoError(t, db.First(job, job.ID).Error)
 			assert.Equal(t, model.SystemTaskStatusSucceeded, job.Status)
+			require.NoError(t, db.First(&restored, restored.Id).Error)
+			assert.Equal(t, 50, restored.Quota)
 			require.NoError(t, db.First(&user, user.Id).Error)
 			assert.Equal(t, 100, user.Quota)
 			assert.False(t, handler.Enabled())

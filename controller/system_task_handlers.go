@@ -199,8 +199,11 @@ func (asyncTaskPollHandler) Run(ctx context.Context, task *model.SystemTask, run
 	var summary service.TaskPollSummary
 	if constant.UpdateTask {
 		summary = service.RunTaskPollingOnce(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
-	} else if err := model.RetryPendingTaskRefunds(ctx); err != nil {
-		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
+	} else {
+		summary.RefundError = model.RetryPendingTaskRefunds(ctx)
+	}
+	if summary.RefundError != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, summary.RefundError)
 		return
 	}
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)

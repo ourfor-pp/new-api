@@ -72,8 +72,8 @@ type Task struct {
 	// 禁止返回给用户，内部可能包含key等隐私信息
 	PrivateData TaskPrivateData `json:"-" gorm:"column:private_data;type:json"`
 	Data        json.RawMessage `json:"data" gorm:"type:json"`
-	// Only direct-write reservations on an immediate failure are recoverable.
-	// Older failed tasks may already have been refunded despite a nonzero quota.
+	// The existing refund_pending column owns a submit-time adjustment.
+	// While set, Quota is the reservation. Older unmarked rows are never replayed.
 	RefundPending bool `json:"-" gorm:"index"`
 }
 
@@ -194,6 +194,9 @@ type TaskPluginAuthorSnapshot struct {
 
 // TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
 type TaskBillingContext struct {
+	// Immutable target for a difference between reserved and submitted cost.
+	// Legacy pending failures omit the target and always settle at zero.
+	SubmissionQuota          *int                         `json:"submission_quota,omitempty"`
 	SubscriptionResetVersion int64                        `json:"subscription_reset_version,omitempty"`
 	SubscriptionRequestID    string                       `json:"subscription_request_id,omitempty"`
 	ModelPrice               float64                      `json:"model_price,omitempty"`       // 模型单价
@@ -442,7 +445,7 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 // (FAILURE sorts before SUCCESS), so the database reads only unfinished rows
 // from the status index instead of scanning every finished task.
 func unfinishedTasks(tx *gorm.DB) *gorm.DB {
-	return tx.Where("status < ? OR (status > ? AND status < ?) OR status > ?",
+	return tx.Where("refund_pending IS NULL OR refund_pending = ?", false).Where("status < ? OR (status > ? AND status < ?) OR status > ?",
 		TaskStatusFailure, TaskStatusFailure, TaskStatusSuccess, TaskStatusSuccess)
 }
 
@@ -481,12 +484,12 @@ func HasUnfinishedSyncTasks() bool {
 	return err == nil && id != 0
 }
 
-// HasPendingTaskRefunds includes only failed submissions awaiting settlement.
-// They must never return to provider polling or timeout processing.
+// HasPendingTaskRefunds also schedules differences on accepted submissions.
+// Polling must wait for the submitted amount to be durable.
 func HasPendingTaskRefunds() bool {
 	var id int64
 	err := DB.Model(&Task{}).
-		Where("refund_pending = ? AND status = ?", true, TaskStatusFailure).
+		Where("refund_pending = ?", true).
 		Limit(1).
 		Pluck("id", &id).Error
 	return err == nil && id != 0
@@ -646,7 +649,13 @@ func (t *Task) UpdateQuota() error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
+	// Settlement can clear quota and refund_pending without changing the
+	// terminal status. A stale full-row update would rearm that refund.
+	if t.RefundPending || fromStatus == TaskStatusFailure || fromStatus == TaskStatusSuccess {
+		return false, nil
+	}
+	result := DB.Model(t).Where("status = ?", fromStatus).
+		Where("refund_pending IS NULL OR refund_pending = ?", false).Select("*").Updates(t)
 	if result.Error != nil {
 		return false, result.Error
 	}

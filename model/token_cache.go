@@ -9,12 +9,13 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
+// This node cannot vouch for a balance left behind by an earlier process,
+// particularly one that queued writes in memory. Reload it once from SQL.
+var tokenCacheEpoch = common.GetUUID()
+
 func (token Token) cacheMAC() (string, error) {
 	key := getTokenCacheKey(token.Key)
 	token.Key = ""
-	token.RemainQuota = 0
-	token.UsedQuota = 0
-	token.AccessedTime = 0
 	if token.AllowIps != nil && *token.AllowIps == "" {
 		token.AllowIps = nil
 	}
@@ -22,7 +23,9 @@ func (token Token) cacheMAC() (string, error) {
 		Token          Token
 		AutoGroups     string
 		CacheExpiresAt int64
-	}{token, token.AutoGroups, token.CacheExpiresAt})
+		Epoch          string
+		Version        uint64
+	}{token, token.AutoGroups, token.CacheExpiresAt, tokenCacheEpoch, tokenQuotaBarrier(token.Id).version.Load()})
 }
 
 func getTokenCacheKey(key string) string {
@@ -65,10 +68,28 @@ func invalidateTokenCacheForMutation(key string) error {
 	return common.RDB.Del(ctx, getTokenCacheKey(key)).Err()
 }
 
-// cacheInitToken publishes database metadata when the hash is cold or fails
-// verification. Existing quota counters survive repairs because pre-consume
-// can update Redis before the database catches up; counters that are no
-// longer integers are replaced from the snapshot.
+// syncTokenQuotaCache runs under tokenQuotaBarrier after SQL has committed.
+// Failure only makes the cache cold. Retrying a delta would charge twice.
+func syncTokenQuotaCache(id int, key string) {
+	tokenQuotaBarrier(id).version.Add(1)
+	if !common.RedisEnabled || key == "" {
+		return
+	}
+	var token Token
+	if err := DB.Where("id = ?", id).First(&token).Error; err != nil {
+		common.SysLog(common.LogText("failed to reload token quota for token %d: %s", id, err))
+		return
+	}
+	if token.Key != key {
+		return
+	}
+	if _, err := cacheInitToken(token); err != nil {
+		common.SysLog(common.LogText("failed to sync settlement for token %d: %s", id, err))
+	}
+}
+
+// cacheInitToken publishes a complete signed SQL snapshot. Keep an existing
+// valid snapshot if a delayed reader tries to publish an older balance.
 // Returns 0 when fenced, 1 after initialization, or 2 for an existing hash.
 func cacheInitToken(token Token) (int, error) {
 	if !common.RedisEnabled {
@@ -110,11 +131,10 @@ redis.call('HSET', KEYS[1],
   'UnlimitedQuota', ARGV[8], 'ModelLimitsEnabled', ARGV[9], 'ModelLimits', ARGV[10],
   'AllowIps', ARGV[11], 'Group', ARGV[12], 'CrossGroupRetry', ARGV[13],
   'AutoGroups', ARGV[14], 'AllowUserQuotaQuery', ARGV[17],
-  'CacheExpiresAt', ARGV[19], 'CacheMAC', ARGV[20], 'CreditRevision', ARGV[23])
-for _, counter in ipairs({{'AccessedTime', ARGV[6]}, {'RemainQuota', ARGV[15]}, {'UsedQuota', ARGV[16]}}) do
-  if not string.match(redis.call('HGET', KEYS[1], counter[1]) or '', '^-?%d+$') then
-    redis.call('HSET', KEYS[1], counter[1], counter[2])
-  end
+  'CacheExpiresAt', ARGV[19], 'CacheMAC', ARGV[20], 'CreditRevision', ARGV[23],
+  'AccessedTime', ARGV[6], 'RemainQuota', ARGV[15], 'UsedQuota', ARGV[16])
+if tonumber(ARGV[23]) > 0 then
+  redis.call('SET', KEYS[3], ARGV[23])
 end
 redis.call('EXPIRE', KEYS[1], ARGV[18])
 if exists == 1 then

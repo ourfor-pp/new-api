@@ -32,7 +32,6 @@ type BillingSession struct {
 	funding          FundingSource
 	preConsumedQuota int    // 实际预扣额度（信任用户可能为 0）
 	tokenConsumed    int    // 令牌额度实际扣减量
-	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted          bool   // 是否命中信任额度旁路
 	settlementDelta  int    // 开始结算后固定差额，不能再追加预扣或退回预扣
 	commitErr        error  // 提交结果不明时禁止重放非幂等增量
@@ -83,14 +82,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	return nil
 }
 
-// PrepareFailedTaskRefund records only direct reservations. Batch debits may
-// live solely in memory, so they must never be replayed from a database row.
-func (s *BillingSession) PrepareFailedTaskRefund(task *model.Task) {
-	if common.BatchUpdateEnabled || s.relayInfo.RealtimeCommitUnknown || s.GetPreConsumedQuota() <= 0 {
-		return
-	}
-	task.Quota = s.GetPreConsumedQuota()
-	task.RefundPending = true
+// PrepareTaskBilling preserves the reservation period for later polling.
+// Persist every difference before settling, including immediate refunds.
+func (s *BillingSession) PrepareTaskBilling(task *model.Task) {
 	if s.relayInfo.IsPlayground {
 		task.PrivateData.TokenId = 0
 	}
@@ -98,28 +92,43 @@ func (s *BillingSession) PrepareFailedTaskRefund(task *model.Task) {
 		task.PrivateData.BillingContext.SubscriptionResetVersion = sub.quotaResetVersion
 		task.PrivateData.BillingContext.SubscriptionRequestID = sub.requestId
 	}
+	reserved := s.GetPreConsumedQuota()
+	if reserved == task.Quota || s.relayInfo.RealtimeCommitUnknown {
+		return
+	}
+	task.PrivateData.BillingContext.SubmissionQuota = common.GetPointer(task.Quota)
+	task.Quota = reserved
+	task.RefundPending = true
 }
 
-// SettleFailedTask transfers refund ownership to the durable task. A rolled
-// back or uncertain write is retried only via the task's conditional update.
-func (s *BillingSession) SettleFailedTask(task *model.Task) error {
+// SettleSubmittedTask transfers ownership to the task. After insertion only
+// its guarded update may apply the difference or retry an uncertain write.
+func (s *BillingSession) SettleSubmittedTask(task *model.Task) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.settled || s.refunded {
-		return nil
+		return false, nil
 	}
 	if s.commitErr != nil {
-		return s.commitErr
+		return false, s.commitErr
 	}
 	if !task.RefundPending || task.Quota != s.GetPreConsumedQuota() || task.UserId != s.relayInfo.UserId {
-		return errors.New("task refund does not match reservation")
+		return false, errors.New("task does not match reservation")
 	}
-	s.refunded = true
-	s.refundErr = model.RefundPendingTask(task)
-	if s.refundErr == nil && s.relayInfo.BillingSource == BillingSourceSubscription {
-		s.relayInfo.SubscriptionPostDelta -= int64(s.GetPreConsumedQuota())
+	s.settled = true
+	settlement, err := task.SettleSubmission()
+	if err != nil || !settlement.Won {
+		return false, err
 	}
-	return s.refundErr
+	s.relayInfo.SubscriptionPostDelta += settlement.SubscriptionDelta
+	if task.Quota > 0 {
+		if s.relayInfo.BillingSource == BillingSourceSubscription {
+			checkAndSendSubscriptionQuotaNotify(s.relayInfo)
+		} else {
+			checkAndSendQuotaNotify(s.relayInfo)
+		}
+	}
+	return true, nil
 }
 
 // Refund 退还所有预扣费，幂等安全，异步执行。
@@ -163,8 +172,6 @@ func (s *BillingSession) refund(c *gin.Context, wait bool) error {
 	tokenKey := s.relayInfo.TokenKey
 	isPlayground := s.relayInfo.IsPlayground
 	tokenConsumed := s.tokenConsumed
-	extraReserved := s.extraReserved
-	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
 
 	refund := func() {
@@ -173,12 +180,6 @@ func (s *BillingSession) refund(c *gin.Context, wait bool) error {
 		if err := funding.Refund(); err != nil {
 			s.refundErr = errors.Join(s.refundErr, err)
 			common.SysLog(common.LogText("error refunding billing source: %s", err.Error()))
-		}
-		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
-			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
-				s.refundErr = errors.Join(s.refundErr, err)
-				common.SysLog(common.LogText("error refunding subscription extra reserved quota: %s", err.Error()))
-			}
 		}
 		// 2) 退还令牌额度
 		if tokenConsumed > 0 && !isPlayground {
@@ -258,7 +259,9 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 
 	s.preConsumedQuota += delta
 	s.tokenConsumed += delta
-	s.extraReserved += delta
+	if sub, ok := s.funding.(*SubscriptionFunding); ok {
+		sub.extraReserved += int64(delta)
+	}
 	if requireAvailableQuota {
 		s.trusted = false
 	}
@@ -352,7 +355,7 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 		funding.consumed += delta
 		return nil
 	case *SubscriptionFunding:
-		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, int64(delta)); err != nil {
+		if err := model.AdjustSubscriptionReservation(funding.subscriptionId, funding.quotaResetVersion, int64(delta)); err != nil {
 			return types.NewErrorWithStatusCode(
 				errors.New(i18n.Translate(s.lang, i18n.MsgQuotaSubscriptionInsufficient, map[string]any{"Error": err.Error()})),
 				types.ErrorCodeInsufficientUserQuota,
@@ -376,7 +379,7 @@ func (s *BillingSession) rollbackFundingReserve(delta int) {
 			funding.consumed -= delta
 		}
 	case *SubscriptionFunding:
-		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, -int64(delta)); err != nil {
+		if err := model.AdjustSubscriptionReservation(funding.subscriptionId, funding.quotaResetVersion, -int64(delta)); err != nil {
 			common.SysLog(common.LogText("error rolling back subscription funding reserve: %s", err.Error()))
 		}
 	}
@@ -436,10 +439,10 @@ func (s *BillingSession) syncRelayInfo() {
 
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {
 		info.SubscriptionId = sub.subscriptionId
-		info.SubscriptionPreConsumed = sub.preConsumed + int64(s.extraReserved)
+		info.SubscriptionPreConsumed = sub.preConsumed + sub.extraReserved
 		info.SubscriptionPostDelta = 0
 		info.SubscriptionAmountTotal = sub.AmountTotal
-		info.SubscriptionAmountUsedAfterPreConsume = sub.AmountUsedAfter + int64(s.extraReserved)
+		info.SubscriptionAmountUsedAfterPreConsume = sub.AmountUsedAfter + sub.extraReserved
 		info.SubscriptionPlanId = sub.PlanId
 		info.SubscriptionPlanTitle = sub.PlanTitle
 	} else {

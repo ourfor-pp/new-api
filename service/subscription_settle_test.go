@@ -203,6 +203,71 @@ func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testin
 	assert.Equal(t, tokenInitialQuota-2*requestsPerPlan*actualQuota, getTokenRemainQuota(t, tokenID))
 }
 
+func TestSubscriptionReservationAcrossReset(t *testing.T) {
+	const userID, tokenID, initial = 905, 905, 1000
+	const tokenKey = "subscription-reset-fixture"
+	for _, tc := range []struct {
+		name                 string
+		extra, reset, refund bool
+		actual               int
+		wantUsed             int64
+	}{
+		{name: "refund", reset: true, refund: true, wantUsed: 50},
+		{name: "refund with extra", extra: true, reset: true, refund: true, wantUsed: 50},
+		{name: "partial refund", reset: true, actual: 10, wantUsed: 50},
+		{name: "partial refund with extra", extra: true, reset: true, actual: 25, wantUsed: 50},
+		{name: "positive delta remains chargeable", extra: true, reset: true, actual: 40, wantUsed: 55},
+		{name: "same period refund with extra", extra: true, refund: true, wantUsed: 50},
+		{name: "same period settlement with extra", extra: true, actual: 10, wantUsed: 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupSubscriptionSettleTables(t)
+			seedUser(t, userID, 0)
+			seedToken(t, tokenID, userID, tokenKey, initial)
+			sub := seedSubscriptionPlanAndInstance(t, userID, 100, 0, false, time.Hour)
+			c := newBillingTestContext(t)
+			info := &relaycommon.RelayInfo{
+				RequestId: "old-request", UserId: userID, TokenId: tokenID, TokenKey: tokenKey,
+				UserSetting: dto.UserSetting{BillingPreference: "subscription_only", QuotaWarningEnabled: common.GetPointer(false)},
+			}
+			require.Nil(t, PreConsumeBilling(c, 20, info))
+			session := info.Billing.(*BillingSession)
+			held := 20
+			if tc.extra {
+				held = 35
+				require.NoError(t, session.ReserveBeforeSubmit(35))
+			}
+			require.EqualValues(t, held, getSubscriptionUsed(t, sub.Id))
+			require.Equal(t, initial-held, getTokenRemainQuota(t, tokenID))
+			if tc.reset {
+				_, err := model.AdminResetUserSubscriptionsByPlan(userID, sub.PlanId, false)
+				require.NoError(t, err)
+			}
+			_, err := model.PreConsumeUserSubscription("another-request", userID, "model", 0, 50)
+			require.NoError(t, err)
+			if tc.reset {
+				// A price change before dispatch must not extend an expired hold.
+				require.Error(t, session.ReserveBeforeSubmit(40))
+				require.EqualValues(t, 50, getSubscriptionUsed(t, sub.Id))
+			}
+			if tc.refund {
+				require.NoError(t, session.RefundBeforeRetry(c))
+				var record model.SubscriptionPreConsumeRecord
+				require.NoError(t, model.DB.Where("request_id = ?", info.RequestId).First(&record).Error)
+				assert.Equal(t, "refunded", record.Status)
+				require.NoError(t, model.RefundSubscriptionPreConsume(info.RequestId))
+			} else {
+				require.NoError(t, session.Settle(tc.actual))
+				require.NoError(t, session.Settle(tc.actual))
+			}
+			require.NoError(t, session.RefundBeforeRetry(c))
+			assert.Equal(t, tc.wantUsed, getSubscriptionUsed(t, sub.Id))
+			assert.Equal(t, initial-tc.actual, getTokenRemainQuota(t, tokenID))
+			assert.Equal(t, tc.actual, getTokenUsedQuota(t, tokenID))
+		})
+	}
+}
+
 func TestPostConsumeQuotaRejectsSubscriptionOverrun(t *testing.T) {
 	setupSubscriptionSettleTables(t)
 
@@ -254,7 +319,7 @@ func TestRecalculateTaskQuota_SubscriptionOverrunCapsPlan(t *testing.T) {
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceSubscription, sub.Id)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("subscription overrun settle"))
+	require.NoError(t, pollBilling(ctx, task, model.TaskStatusSuccess, actualQuota))
 
 	assert.Equal(t, int64(1000), getSubscriptionUsed(t, sub.Id))
 	assert.Equal(t, actualQuota, task.Quota)

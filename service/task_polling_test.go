@@ -748,6 +748,38 @@ func TestRunTaskPollingOnceDoesNotRefundHistoricalFailedTask(t *testing.T) {
 	assert.Equal(t, int64(0), countLogs(t))
 }
 
+func TestRunTaskPollingOnceSeparatesChannelLocalTaskIDs(t *testing.T) {
+	truncate(t)
+	oldFactory, oldMemory, oldLimit := GetTaskAdaptorFunc, common.MemoryCacheEnabled, constant.TaskQueryLimit
+	t.Cleanup(func() {
+		GetTaskAdaptorFunc, common.MemoryCacheEnabled, constant.TaskQueryLimit = oldFactory, oldMemory, oldLimit
+	})
+	common.MemoryCacheEnabled, constant.TaskQueryLimit = false, 2
+	const upstreamID = "42"
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
+		return &batchPollingAdaptor{results: map[string]*BatchTaskResult{
+			upstreamID: {TaskInfo: relaycommon.TaskInfo{TaskID: upstreamID, Status: model.TaskStatusFailure}},
+		}}
+	}
+	for i, name := range []string{"first", "second"} {
+		id, held := 742+i, (i+1)*100
+		seedTaskPollingChannel(t, id, true)
+		require.NoError(t, model.DB.Create(&model.User{Id: id, Username: name, AffCode: name, Quota: 1000 - held}).Error)
+		seedChargedAccounting(t, id, id, 0, held, 1)
+		task := makeTask(id, id, held, 0, BillingSourceWallet, 0)
+		task.TaskID = name
+		task.SubmitTime = time.Now().Unix()
+		task.Platform = constant.TaskPlatformSuno
+		task.PrivateData.UpstreamTaskID = upstreamID
+		require.NoError(t, model.DB.Create(task).Error)
+	}
+	assert.Equal(t, 2, RunTaskPollingOnce(t.Context(), nil).UnfinishedTasks)
+	assert.Equal(t, 1000, getUserQuota(t, 742))
+	assert.Equal(t, 1000, getUserQuota(t, 743))
+	assert.EqualValues(t, 2, countLogs(t))
+	assert.False(t, model.HasUnfinishedSyncTasks())
+}
+
 func TestRunTaskPollingOnceContinuesAtFullProgress(t *testing.T) {
 	previousLimit := constant.TaskQueryLimit
 	constant.TaskQueryLimit = 100

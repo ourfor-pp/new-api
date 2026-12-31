@@ -282,8 +282,16 @@ func GetTokenById(id int) (*Token, error) {
 }
 
 func GetTokenByKey(key string, fromDB bool) (*Token, error) {
-	// 热缓存是 Redis 的原子快照；只有冷缓存初始化需要阻止同令牌并发消费。
-	if !fromDB && common.RedisEnabled {
+	if !common.RedisEnabled {
+		var token Token
+		if err := DB.Where(commonKeyCol+" = ?", key).First(&token).Error; err != nil {
+			return nil, err
+		}
+		return &token, nil
+	}
+	// Cold fills and writes share the barrier so an earlier read cannot
+	// republish a balance after a later SQL commit.
+	if !fromDB {
 		if token, err := cacheGetTokenByKey(key); err == nil {
 			return token, nil
 		}
@@ -295,33 +303,17 @@ func GetTokenByKey(key string, fromDB bool) (*Token, error) {
 	barrier := tokenQuotaBarrier(identity.Id)
 	barrier.Lock()
 	defer barrier.Unlock()
-	return getTokenByKey(key, fromDB)
-}
-
-func getTokenByKey(key string, fromDB bool) (token *Token, err error) {
-	if !fromDB && common.RedisEnabled {
-		// Try Redis first
-		token, err := cacheGetTokenByKey(key)
-		if err == nil {
+	if !fromDB {
+		if token, err := cacheGetTokenByKey(key); err == nil {
 			return token, nil
 		}
-		// Don't return error - fall through to DB
 	}
-	if common.RedisEnabled {
-		if err = flushTokenQuotaBatchByKey(key); err != nil {
-			return nil, err
-		}
-	}
-	token = &Token{}
-	if err = DB.Where(commonKeyCol+" = ?", key).First(token).Error; err != nil {
+	token := &Token{}
+	if err := DB.Where(commonKeyCol+" = ?", key).First(token).Error; err != nil {
 		return nil, err
 	}
-	if common.RedisEnabled {
-		// 用数据库快照初始化或修复元数据，Lua 保留正在使用的额度计数。
-		// 初始化失败不影响本次读取。
-		if _, cacheErr := cacheInitToken(*token); cacheErr != nil {
-			common.SysLog(common.LogText("failed to init token cache: %s", cacheErr.Error()))
-		}
+	if _, cacheErr := cacheInitToken(*token); cacheErr != nil {
+		common.SysLog(common.LogText("failed to init token cache: %s", cacheErr.Error()))
 	}
 	return token, nil
 }
@@ -333,26 +325,53 @@ func (token *Token) Insert() error {
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
-func (token *Token) Update() (err error) {
+func (token *Token) Update() error {
+	return token.UpdateWithQuotaCheck(false, nil, nil)
+}
+
+var ErrTokenQuotaConflict = errors.New("token quota changed")
+
+// UpdateWithQuotaCheck separates metadata-only edits from explicit balance
+// changes. Legacy callers may still submit an unconditional replacement.
+func (token *Token) UpdateWithQuotaCheck(preserveQuota bool, expectedRemainQuota *int, expectedUnlimitedQuota *bool) error {
 	barrier := tokenQuotaBarrier(token.Id)
 	barrier.Lock()
 	defer barrier.Unlock()
-	// 写库前失效缓存并设置 fence，防止并发读者把过期快照重新写回缓存。
+	barrier.version.Add(1)
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
 	}
-	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
-		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
-		"allow_user_quota_query").Updates(token).Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		fields := []string{"name", "expired_time", "model_limits_enabled", "model_limits", "allow_ips",
+			"group", "cross_group_retry", "auto_groups", "allow_user_quota_query"}
+		if preserveQuota || expectedRemainQuota != nil || expectedUnlimitedQuota != nil {
+			var current Token
+			if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", token.Id, token.UserId).First(&current).Error; err != nil {
+				return err
+			}
+			if preserveQuota {
+				token.RemainQuota, token.UnlimitedQuota = current.RemainQuota, current.UnlimitedQuota
+			} else if (expectedRemainQuota != nil && *expectedRemainQuota != current.RemainQuota) ||
+				(expectedUnlimitedQuota != nil && *expectedUnlimitedQuota != current.UnlimitedQuota) {
+				return ErrTokenQuotaConflict
+			}
+			token.UsedQuota, token.AccessedTime, token.CreditRevision = current.UsedQuota, current.AccessedTime, current.CreditRevision
+			token.Status = current.Status
+		} else {
+			fields = append(fields, "status")
+		}
+		if !preserveQuota {
+			fields = append(fields, "remain_quota", "unlimited_quota")
+		}
+		return tx.Model(token).Select(fields).Updates(token).Error
+	})
 }
 
 func (token *Token) SelectUpdate() (err error) {
 	barrier := tokenQuotaBarrier(token.Id)
 	barrier.Lock()
 	defer barrier.Unlock()
-	if err = flushTokenQuotaBatch(token.Id); err != nil {
-		return err
-	}
+	barrier.version.Add(1)
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before status update: %s", cacheErr.Error()))
 	}
@@ -364,6 +383,7 @@ func (token *Token) Delete() (err error) {
 	barrier := tokenQuotaBarrier(token.Id)
 	barrier.Lock()
 	defer barrier.Unlock()
+	barrier.version.Add(1)
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before delete: %s", cacheErr.Error()))
 	}
@@ -397,7 +417,7 @@ func DisableModelLimits(tokenId int) error {
 	}
 	token.ModelLimitsEnabled = false
 	token.ModelLimits = ""
-	return token.Update()
+	return token.UpdateWithQuotaCheck(true, nil, nil)
 }
 
 func DeleteTokenById(id int, userId int) (err error) {
@@ -413,70 +433,32 @@ func DeleteTokenById(id int, userId int) (err error) {
 	return token.Delete()
 }
 
-func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
-	barrier := tokenQuotaBarrier(tokenId)
-	barrier.Lock()
-	defer barrier.Unlock()
+func IncreaseTokenQuota(id int, key string, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	if common.RedisEnabled {
-		func() {
-			// 守卫式增量：哈希不存在时跳过，由下次读取从数据库水合，
-			// 绝不创建只有配额字段的残缺哈希。
-			if _, err := cacheApplyTokenQuotaDelta(tokenId, key, int64(quota)); err != nil {
-				common.SysLog(common.LogText("failed to increase token quota: %s", err.Error()))
-			}
-		}()
+	return changeTokenQuota(id, key, quota)
+}
+
+func DecreaseTokenQuota(id int, key string, quota int) error {
+	if quota < 0 {
+		return errors.New("quota cannot be negative")
 	}
-	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
+	return changeTokenQuota(id, key, -quota)
+}
+
+func changeTokenQuota(id int, key string, delta int) error {
+	if delta == 0 {
 		return nil
 	}
-	return increaseTokenQuota(tokenId, quota)
-}
-
-func increaseTokenQuota(id int, quota int) (err error) {
-	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", quota),
-			"used_quota":    gorm.Expr("used_quota - ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		},
-	).Error
-	return err
-}
-
-func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 	barrier := tokenQuotaBarrier(id)
 	barrier.Lock()
 	defer barrier.Unlock()
-	if quota < 0 {
-		return errors.New("quota cannot be negative")
+	if err := applyTokenQuotaDelta(DB, id, delta); err != nil {
+		return err
 	}
-	if common.RedisEnabled {
-		func() {
-			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
-				common.SysLog(common.LogText("failed to decrease token quota: %s", err.Error()))
-			}
-		}()
-	}
-	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
-		return nil
-	}
-	return decreaseTokenQuota(id, quota)
-}
-
-func decreaseTokenQuota(id int, quota int) (err error) {
-	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		},
-	).Error
-	return err
+	syncTokenQuotaCache(id, key)
+	return nil
 }
 
 // CountUserTokens returns total number of tokens for the given user, used for pagination
@@ -511,7 +493,14 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	if err := tx.Commit().Error; err != nil {
 		return 0, err
 	}
-
+	// Wait for any in-flight cache fill only after releasing the connection.
+	// A Redis outage must not make a deleted token usable on recovery.
+	for _, token := range tokens {
+		barrier := tokenQuotaBarrier(token.Id)
+		barrier.Lock()
+		barrier.version.Add(1)
+		barrier.Unlock()
+	}
 	return len(tokens), nil
 }
 

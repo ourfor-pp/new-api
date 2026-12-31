@@ -86,22 +86,16 @@ func TestRefundQuotaReservationsDatabaseMatrix(t *testing.T) {
 					reserved, err = TryReserveTokenQuota(token.Id, token.Key, 5000, false)
 					require.NoError(t, err)
 					require.True(t, reserved)
+					assert.Equal(t, 1000, getUserQuotaFromDB(t, user.Id))
+					assert.Equal(t, 1000, getTokenFromDB(t, token.Id).RemainQuota)
 					if tc.cacheLost {
 						require.NoError(t, common.RDB.Del(context.Background(), getUserCacheKey(user.Id), getTokenCacheKey(token.Key)).Err())
 					}
-					userErr := RefundUserQuotaReservation(user.Id, 5000)
-					tokenErr := RefundTokenQuotaReservation(token.Id, token.Key, 5000)
-					if tc.cacheLost {
-						require.Error(t, userErr, "caller must stop instead of retrying against a stale database balance")
-						require.Error(t, tokenErr)
-						batchUpdate()
-						assert.Equal(t, 6000, getUserQuotaFromDB(t, user.Id))
-						assert.Equal(t, 6000, getTokenFromDB(t, token.Id).RemainQuota)
-						assert.Zero(t, getTokenFromDB(t, token.Id).UsedQuota)
-						return
-					}
-					require.NoError(t, userErr)
-					require.NoError(t, tokenErr)
+					require.NoError(t, RefundUserQuotaReservation(user.Id, 5000))
+					require.NoError(t, RefundTokenQuotaReservation(token.Id, token.Key, 5000))
+					assert.Equal(t, 6000, getUserQuotaFromDB(t, user.Id))
+					assert.Equal(t, 6000, getTokenFromDB(t, token.Id).RemainQuota)
+					assert.Zero(t, getTokenFromDB(t, token.Id).UsedQuota)
 					// No batch flush or sleep before reserving the fallback provider.
 					reserved, err = TryReserveUserQuota(user.Id, 3000)
 					require.NoError(t, err)
@@ -262,39 +256,43 @@ func TestTryReserveQuotaWithoutRedis(t *testing.T) {
 	assert.Equal(t, 55, getTokenFromDB(t, token.Id).RemainQuota)
 }
 
-func TestRedisBatchReserveNeverFallsBackToStaleDatabaseBalance(t *testing.T) {
+func TestRedisBatchReservationSurvivesCacheLoss(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)
 	useUserCacheMiniRedis(t)
 	common.BatchUpdateEnabled = true
-
-	user := createReserveTestUser(t, 10)
-	reserved, err := TryReserveUserQuota(user.Id, 8)
+	user := createReserveTestUser(t, 100)
+	token := createReserveTestToken(t, 100)
+	ok, err := TryReserveUserQuota(user.Id, 75)
 	require.NoError(t, err)
-	assert.True(t, reserved)
-	assert.Equal(t, 10, getUserQuotaFromDB(t, user.Id), "batch delta is not flushed yet")
-
-	reserved, err = TryReserveUserQuota(user.Id, 3)
+	require.True(t, ok)
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 75, false)
 	require.NoError(t, err)
-	assert.False(t, reserved, "stale DB balance must not authorize a second spend")
+	require.True(t, ok)
+	require.NoError(t, common.RDB.Del(t.Context(), getUserCacheKey(user.Id), getTokenCacheKey(token.Key)).Err())
+	ok, err = TryReserveUserQuota(user.Id, 30)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 30, false)
+	require.NoError(t, err)
+	assert.False(t, ok)
 	cachedUser, err := GetUserCache(user.Id)
 	require.NoError(t, err)
-	assert.Equal(t, 2, cachedUser.Quota)
-
-	token := createReserveTestToken(t, 9)
-	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 7, false)
+	assert.Equal(t, 25, cachedUser.Quota)
+	cachedToken, err := GetTokenByKey(token.Key, false)
 	require.NoError(t, err)
-	assert.True(t, reserved)
-	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 3, false)
-	require.NoError(t, err)
-	assert.False(t, reserved)
-	assert.Equal(t, 9, getTokenFromDB(t, token.Id).RemainQuota)
-
+	assert.Equal(t, 25, cachedToken.RemainQuota)
+	assert.Equal(t, 75, cachedToken.UsedQuota)
+	UpdateUserUsedQuotaAndRequestCount(user.Id, 75)
 	batchUpdate()
-	assert.Equal(t, 2, getUserQuotaFromDB(t, user.Id))
+	var saved User
+	require.NoError(t, DB.First(&saved, user.Id).Error)
+	assert.Equal(t, 25, saved.Quota)
+	assert.Equal(t, 75, saved.UsedQuota)
+	assert.Equal(t, 1, saved.RequestCount)
 	reloadedToken := getTokenFromDB(t, token.Id)
-	assert.Equal(t, 2, reloadedToken.RemainQuota)
-	assert.Equal(t, 7, reloadedToken.UsedQuota)
+	assert.Equal(t, 25, reloadedToken.RemainQuota)
+	assert.Equal(t, 75, reloadedToken.UsedQuota)
 }
 
 func TestWalletSettlementPreservesRedisReservations(t *testing.T) {
@@ -313,20 +311,18 @@ func TestWalletSettlementPreservesRedisReservations(t *testing.T) {
 			require.NoError(t, populateUserCache(user))
 			_, err := cacheInitToken(token)
 			require.NoError(t, err)
-			// A reservation that has not reached this instance's queue or SQL.
-			result, _, err := cacheTryReserveUserQuota(user.Id, 20)
+			ok, err := TryReserveUserQuota(user.Id, 20)
 			require.NoError(t, err)
-			require.Equal(t, cacheQuotaOK, result)
-			result, err = cacheTryReserveTokenQuota(token.Id, token.Key, 20)
+			require.True(t, ok)
+			ok, err = TryReserveTokenQuota(token.Id, token.Key, 20, false)
 			require.NoError(t, err)
-			require.Equal(t, cacheQuotaOK, result)
+			require.True(t, ok)
 			require.NoError(t, SettleWalletQuota(user.Id, 30, &SettlementToken{ID: token.Id, Key: token.Key}))
+			assert.Equal(t, 50, getUserQuotaFromDB(t, user.Id))
+			assert.Equal(t, 50, getTokenFromDB(t, token.Id).RemainQuota)
 			if batch {
-				assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
 				batchUpdate()
 			}
-			assert.Equal(t, 70, getUserQuotaFromDB(t, user.Id))
-			assert.Equal(t, 70, getTokenFromDB(t, token.Id).RemainQuota)
 			cachedUser, err := cacheGetUserBase(user.Id)
 			require.NoError(t, err)
 			cachedToken, err := cacheGetTokenByKey(token.Key)
@@ -352,7 +348,7 @@ func TestSettlementAfterTokenDeletion(t *testing.T) {
 	assert.Equal(t, 40, stored.UsedQuota)
 }
 
-func TestBatchUpdateAccumulatesTwoMaximumRequestCharges(t *testing.T) {
+func TestBatchStatisticsDoNotReplayTwoMaximumRequestCharges(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)
 	common.BatchUpdateEnabled = true
@@ -368,20 +364,20 @@ func TestBatchUpdateAccumulatesTwoMaximumRequestCharges(t *testing.T) {
 func TestBatchUpdateAccumulatorSaturatesOverflow(t *testing.T) {
 	resetBatchUpdateTestState(t)
 
-	addNewRecord(BatchUpdateTypeUserQuota, 1, math.MaxInt)
-	addNewRecord(BatchUpdateTypeUserQuota, 1, 1)
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Lock()
-	assert.Equal(t, math.MaxInt, batchUpdateStores[BatchUpdateTypeUserQuota][1])
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
+	addNewRecord(BatchUpdateTypeUsedQuota, 1, math.MaxInt)
+	addNewRecord(BatchUpdateTypeUsedQuota, 1, 1)
+	batchUpdateLocks[BatchUpdateTypeUsedQuota].Lock()
+	assert.Equal(t, math.MaxInt, batchUpdateStores[BatchUpdateTypeUsedQuota][1])
+	batchUpdateLocks[BatchUpdateTypeUsedQuota].Unlock()
 
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Lock()
-	batchUpdateStores[BatchUpdateTypeUserQuota] = make(map[int]int)
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
-	addNewRecord(BatchUpdateTypeUserQuota, 1, math.MinInt)
-	addNewRecord(BatchUpdateTypeUserQuota, 1, -1)
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Lock()
-	assert.Equal(t, math.MinInt, batchUpdateStores[BatchUpdateTypeUserQuota][1])
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
+	batchUpdateLocks[BatchUpdateTypeUsedQuota].Lock()
+	batchUpdateStores[BatchUpdateTypeUsedQuota] = make(map[int]int)
+	batchUpdateLocks[BatchUpdateTypeUsedQuota].Unlock()
+	addNewRecord(BatchUpdateTypeUsedQuota, 1, math.MinInt)
+	addNewRecord(BatchUpdateTypeUsedQuota, 1, -1)
+	batchUpdateLocks[BatchUpdateTypeUsedQuota].Lock()
+	assert.Equal(t, math.MinInt, batchUpdateStores[BatchUpdateTypeUsedQuota][1])
+	batchUpdateLocks[BatchUpdateTypeUsedQuota].Unlock()
 }
 
 func TestReserveFallsBackToDatabaseWhenRedisIsUnavailable(t *testing.T) {
@@ -416,7 +412,7 @@ func TestReserveFallsBackToDatabaseWhenRedisIsUnavailable(t *testing.T) {
 	assert.Equal(t, 5, persisted.UsedQuota)
 }
 
-func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {
+func TestSynchronousReserveLeavesBalancesUnchangedForDeletedRows(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)
 	useUserCacheMiniRedis(t)
@@ -445,7 +441,7 @@ func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {
 	assert.Zero(t, cachedToken.UsedQuota)
 }
 
-func TestRejectedWalletReservationPreservesConcurrentBatchDebit(t *testing.T) {
+func TestRejectedWalletReservationAfterMixedDebits(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)
 	useUserCacheMiniRedis(t)
@@ -454,23 +450,17 @@ func TestRejectedWalletReservationPreservesConcurrentBatchDebit(t *testing.T) {
 	// Another deployment has committed a charge outside this Redis.
 	require.NoError(t, decreaseUserQuota(user.Id, 10))
 
-	// The batch writer shares the same live counter. Its debit lands
-	// between our Redis reservation and the failed conditional UPDATE.
-	const callback = "test:batch_settlement_during_reservation"
-	updates := DB.Callback().Update()
-	require.NoError(t, updates.Before("gorm:update").Register(callback, func(tx *gorm.DB) {
-		common.BatchUpdateEnabled = true
-		defer func() { common.BatchUpdateEnabled = false }()
-		require.NoError(t, SettleWalletQuota(user.Id, 60, nil))
-	}))
-	ok, err := TryReserveUserQuota(user.Id, 100)
-	require.NoError(t, updates.Remove(callback))
-	require.NoError(t, err)
-	require.False(t, ok)
 	common.BatchUpdateEnabled = true
-	ok, err = TryReserveUserQuota(user.Id, 60)
-	require.NoError(t, err)
-	assert.False(t, ok)
+	require.NoError(t, SettleWalletQuota(user.Id, 60, nil))
+	for _, batch := range []bool{false, true} {
+		common.BatchUpdateEnabled = batch
+		ok, err := TryReserveUserQuota(user.Id, 35)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		cached, err := cacheGetUserBase(user.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 30, cached.Quota)
+	}
 	batchUpdate()
 	assert.Equal(t, 30, getUserQuotaFromDB(t, user.Id))
 }
@@ -511,9 +501,9 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	require.NoError(t, err)
 	stale := *loaded
 
-	result, err := cacheApplyTokenQuotaDelta(token.Id, token.Key, -70)
+	result, err := TryReserveTokenQuota(token.Id, token.Key, 70, false)
 	require.NoError(t, err)
-	require.Equal(t, cacheQuotaOK, result)
+	require.True(t, result)
 
 	// 已存在的哈希只刷新 TTL：数据库快照不得覆盖已被原子预扣的余额。
 	code, err := cacheInitToken(stale)
@@ -535,8 +525,8 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	server.FastForward(time.Duration(tokenCacheFenceSeconds+1) * time.Second)
 	fresh, err := GetTokenByKey(token.Key, false)
 	require.NoError(t, err)
-	assert.Equal(t, 100, fresh.RemainQuota)
+	assert.Equal(t, 30, fresh.RemainQuota)
 	cached, err = cacheGetTokenByKey(token.Key)
 	require.NoError(t, err)
-	assert.Equal(t, 100, cached.RemainQuota)
+	assert.Equal(t, 30, cached.RemainQuota)
 }

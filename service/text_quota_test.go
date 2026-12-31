@@ -251,9 +251,15 @@ func TestWalletRefillWithConcurrentBatchSettlement(t *testing.T) {
 	common.BatchUpdateEnabled = false
 	t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
 
-	// A batch writer sharing this Redis settles against the freshly loaded
-	// balance before the direct writer gets its COMMIT acknowledgement.
+	// A writer with batch statistics enabled settles against the freshly
+	// loaded balance before the first writer gets its COMMIT acknowledgement.
+	// Both charges must already be durable before any statistics flush.
+	var secondCommit bool
 	hookSettlementCommit(t, nil, func() error {
+		if secondCommit {
+			return nil
+		}
+		secondCommit = true
 		if _, err := model.GetUserCache(id); err != nil {
 			return err
 		}
@@ -262,9 +268,7 @@ func TestWalletRefillWithConcurrentBatchSettlement(t *testing.T) {
 		return model.SettleWalletQuota(id, 60, nil)
 	})
 	require.NoError(t, model.SettleWalletQuota(id, 10, nil))
-	common.BatchUpdateEnabled = true
-	t.Cleanup(func() { assert.NoError(t, model.SettleWalletQuota(id, -60, nil)) })
-	assert.Equal(t, 90, getUserQuota(t, id))
+	assert.Equal(t, 30, getUserQuota(t, id))
 	balance, err := model.GetUserQuota(id, false)
 	require.NoError(t, err)
 	assert.Equal(t, 30, balance)
@@ -292,14 +296,16 @@ func TestSettlementWithIndependentRedis(t *testing.T) {
 	require.NoError(t, model.SettleWalletQuota(id, 30, &model.SettlementToken{ID: id, Key: key}))
 	assert.Equal(t, 50, getUserQuota(t, id))
 	assert.Equal(t, 50, getTokenRemainQuota(t, id))
-	// Each independent cache only receives its own delta until reloaded.
+	// The active cache publishes the committed wallet balance. The token
+	// version also invalidates this process's older entry in the other cache.
 	user, err := model.GetUserCache(id)
 	require.NoError(t, err)
-	assert.Equal(t, 70, user.Quota)
+	assert.Equal(t, 50, user.Quota)
 	common.RDB = second
 	token, err := model.GetTokenByKey(key, false)
 	require.NoError(t, err)
-	assert.Equal(t, 80, token.RemainQuota)
+	assert.Equal(t, 50, token.RemainQuota)
+	assert.Equal(t, 50, token.UsedQuota)
 	// The other instance has committed its charge. A stale local balance
 	// cannot authorize a new reservation against the shared wallet.
 	ok, err = model.TryReserveUserQuota(id, 60)
@@ -429,12 +435,16 @@ func runSettlementFailureCases(t *testing.T) {
 	}{
 		{name: "wallet charge", actual: 15_000},
 		{name: "wallet refund", actual: 2_000},
+		{name: "batch statistics wallet refund", actual: 2_000, batch: true},
 		{name: "capped subscription", actual: 15_000, subscription: true},
 		{name: "commit acknowledgement lost", actual: 15_000, lostCommit: true},
 		{name: "batch subscription acknowledgement lost", actual: 9_000, subscription: true, batch: true, lostCommit: true},
 		{name: "without session", actual: 15_000, noSession: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			previousBatch := common.BatchUpdateEnabled
+			common.BatchUpdateEnabled = tc.batch
+			t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
 			user := model.User{Username: "settlement-failure", Quota: initial}
 			require.NoError(t, db.Create(&user).Error)
 			t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&user).Error) })
@@ -464,9 +474,6 @@ func runSettlementFailureCases(t *testing.T) {
 			}
 
 			if tc.lostCommit {
-				previousBatch := common.BatchUpdateEnabled
-				common.BatchUpdateEnabled = tc.batch
-				t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
 				t.Run("lost acknowledgement", func(t *testing.T) {
 					hookSettlementCommit(t, nil, loseSettlementAcknowledgement)
 					require.ErrorIs(t, SettleBilling(ctx, info, tc.actual), model.ErrSettlementCommitUnknown)
@@ -476,6 +483,7 @@ func runSettlementFailureCases(t *testing.T) {
 				if tc.subscription {
 					assert.EqualValues(t, tc.actual, getSubscriptionUsed(t, info.SubscriptionId))
 					assert.Equal(t, initial, getUserQuota(t, user.Id))
+					assert.Equal(t, tc.actual, getTokenUsedQuota(t, token.Id))
 					return
 				}
 				assert.Equal(t, initial-tc.actual, getUserQuota(t, user.Id))

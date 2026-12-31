@@ -19,19 +19,9 @@ func quotaReminderKey(userId int) string {
 	return fmt.Sprintf("quota_reminded:%d", userId)
 }
 
-// GetSettledUserQuota returns the wallet balance after settlement. When Redis
-// is enabled the cache is updated synchronously by quota mutations; when Redis
-// is disabled and batch updates are enabled, pending unflushed deltas are added
-// to the database balance so the reminder check sees the settled amount.
+// GetSettledUserQuota includes all committed charges, even in batch mode.
 func GetSettledUserQuota(userId int) (int, error) {
-	if common.RedisEnabled {
-		return GetUserQuota(userId, false)
-	}
-	quota, err := GetUserQuota(userId, true)
-	if err != nil {
-		return 0, err
-	}
-	return quota + pendingBatchUpdateDelta(BatchUpdateTypeUserQuota, userId), nil
+	return GetUserQuota(userId, true)
 }
 
 // ClaimWalletQuotaReminder updates the low-balance reminder latch for userId.

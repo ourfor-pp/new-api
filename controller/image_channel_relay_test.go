@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func TestImageChannelsPreserveRoutingAndBilling(t *testing.T) {
 		pin, retries, wantStatus                  int
 		wantCalls                                 []string
 		multipart, subscription, acceptedFailure  bool
-		refundFailure, streamFailure              bool
+		refundFailure, streamFailure, batchRefund bool
 		legacy, origin                            bool
 		requestPlugins, channelIngress            bool
 		report, rejectIngress                     bool
@@ -69,6 +70,7 @@ func TestImageChannelsPreserveRoutingAndBilling(t *testing.T) {
 		{name: "subscription_native_to_plugin", failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"native", "plugin"}, subscription: true},
 		{name: "subscription_plugin_to_native", firstPlugin: true, failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin", "native"}, subscription: true},
 		{name: "accepted_task_failure", firstPlugin: true, retries: 1, wantStatus: 400, wantCalls: []string{"plugin"}, acceptedFailure: true},
+		{name: "batch_statistics_pending_refund", firstPlugin: true, retries: 1, wantStatus: 500, wantCalls: []string{"plugin"}, acceptedFailure: true, batchRefund: true},
 		{name: "upstream_rejects_parameters", firstPlugin: true, retries: 1, wantStatus: 400, wantCalls: []string{"plugin"}, upstreamRejected: true},
 		{name: "subscription_refund_failure", failFirst: true, retries: 1, wantStatus: 503, wantCalls: []string{"native"}, subscription: true, refundFailure: true},
 		{name: "accepted_stream_failure", firstPlugin: true, retries: 1, wantStatus: 502, wantCalls: []string{"plugin"}, streamFailure: true},
@@ -85,7 +87,7 @@ func TestImageChannelsPreserveRoutingAndBilling(t *testing.T) {
 		{name: "ingress_rejection", retries: 1, wantStatus: 400, wantCalls: []string{}, requestPlugins: true, rejectIngress: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Log{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{})
+			db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.SystemTask{}, &model.Log{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{})
 			oldDB, oldLogDB := model.DB, model.LOG_DB
 			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 			oldRedis, oldMemory, oldBatch, oldConsume, oldExport, oldRetry, oldError := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled, common.RetryTimes, constant.ErrorLogEnabled
@@ -158,6 +160,15 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 			_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.Unregister("mixed-image")) })
+			var providerDeclined atomic.Bool
+			if tc.batchRefund {
+				common.BatchUpdateEnabled = true
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("image-token-refund", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Model.(*model.Token); ok && providerDeclined.Load() {
+						tx.AddError(errors.New("injected token credit failure"))
+					}
+				}))
+			}
 			calls := []string{}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				kind := "native"
@@ -212,6 +223,7 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 					return
 				}
 				if tc.acceptedFailure {
+					providerDeclined.Store(true)
 					_, _ = w.Write([]byte(`{"failed":true}`))
 					return
 				}
@@ -370,6 +382,24 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 			}
 			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			assert.Equal(t, tc.wantCalls, calls)
+			if tc.batchRefund {
+				require.Contains(t, rec.Body.String(), "task_billing_settlement_failed")
+				require.NoError(t, db.Callback().Update().Remove("image-token-refund"))
+				var held model.Task
+				require.NoError(t, db.First(&held).Error)
+				require.True(t, held.RefundPending)
+				reserved := common.QuotaRound(0.006 * common.QuotaPerUnit)
+				require.Equal(t, reserved, held.Quota)
+				var wallet model.User
+				var credential model.Token
+				require.NoError(t, db.First(&wallet, user.Id).Error)
+				require.NoError(t, db.First(&credential, token.Id).Error)
+				assert.Equal(t, initial-reserved, wallet.Quota)
+				assert.Equal(t, initial-reserved, credential.RemainQuota)
+				assert.Equal(t, reserved, credential.UsedQuota)
+				require.NoError(t, model.RetryPendingTaskRefunds(t.Context()))
+				assert.False(t, model.HasPendingTaskRefunds())
+			}
 			if tc.report {
 				select {
 				case report := <-reports:
@@ -461,7 +491,7 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 					require.Len(t, other.RequestPlugins, 1, "the final log must carry global ingress once")
 					assert.Equal(t, "ingress", other.RequestPlugins[0].Stage)
 				}
-			} else if tc.acceptedFailure {
+			} else if tc.acceptedFailure && !tc.batchRefund {
 				require.Len(t, logs, 1)
 				assert.Zero(t, logs[0].Quota)
 			} else {

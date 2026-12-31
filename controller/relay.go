@@ -915,8 +915,8 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 		}
 	}
 	session, _ := relayInfo.Billing.(*service.BillingSession)
-	if task.Status == model.TaskStatusFailure && result.Quota == 0 && session != nil {
-		session.PrepareFailedTaskRefund(task)
+	if session != nil {
+		session.PrepareTaskBilling(task)
 	}
 	perfmetrics.PrepareQualityTask(c, task, relayInfo)
 	diagnostics.insertStart(task)
@@ -952,8 +952,9 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 	diagnostics.settleStart(task, result.Quota)
 
 	var settleErr error
+	recordUsage := true
 	if task.RefundPending {
-		settleErr = session.SettleFailedTask(task)
+		recordUsage, settleErr = session.SettleSubmittedTask(task)
 	} else {
 		settleErr = service.SettleBilling(c, relayInfo, result.Quota)
 	}
@@ -969,7 +970,9 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 	} else {
 		policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "stop", Reason: "task_failed", Source: "upstream"}})
 	}
-	service.LogTaskConsumption(c, relayInfo, task)
+	if recordUsage {
+		service.LogTaskConsumption(c, relayInfo, task)
+	}
 	diagnostics.complete(task, result.Quota)
 
 	return &taskSubmissionOutcome{Result: result, Task: task, RelayInfo: relayInfo}, nil

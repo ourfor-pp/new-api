@@ -59,45 +59,15 @@ func tokenUsageIdentity(token *Token) TokenUsageIdentity {
 }
 
 func ReadTokenUsageOverview(ctx context.Context, owner, id int) (TokenUsageOverview, error) {
-	token, err := readCurrentTokenSnapshot(ctx, owner, id)
-	if err != nil {
+	var token Token
+	if err := DB.WithContext(ctx).Where("id = ? AND user_id = ?", id, owner).First(&token).Error; err != nil {
 		return TokenUsageOverview{}, err
 	}
-	current := token
-	available, used := int64(current.RemainQuota), int64(current.UsedQuota)
+	available, used := int64(token.RemainQuota), int64(token.UsedQuota)
 	if (used > 0 && available > math.MaxInt64-used) || (used < 0 && available < math.MinInt64-used) {
 		return TokenUsageOverview{}, ErrTokenUsageInvalid
 	}
 	return TokenUsageOverview{TokenUsageIdentity: tokenUsageIdentity(&token), TotalAvailable: available, TotalUsed: used, TotalGranted: available + used}, nil
-}
-
-// 查询令牌的当前快照，结转待落库消费并优先读取缓存的实时额度。
-func readCurrentTokenSnapshot(ctx context.Context, owner, id int) (Token, error) {
-	barrier := tokenQuotaBarrier(id)
-	barrier.Lock()
-	defer barrier.Unlock()
-	var token Token
-	if err := DB.WithContext(ctx).Where("id = ? AND user_id = ?", id, owner).First(&token).Error; err != nil {
-		return Token{}, err
-	}
-	// 读取只结转该令牌已发生的消费，不产生新的额度变动。
-	if err := flushTokenQuotaBatch(id); err != nil {
-		return Token{}, err
-	}
-	current := token
-	cached := false
-	if common.RedisEnabled {
-		if snapshot, err := cacheGetTokenByKey(token.Key); err == nil && snapshot.Id == id && snapshot.UserId == owner {
-			current = *snapshot
-			cached = true
-		}
-	}
-	if !cached {
-		if err := DB.WithContext(ctx).Where("id = ? AND user_id = ?", id, owner).First(&current).Error; err != nil {
-			return Token{}, err
-		}
-	}
-	return current, nil
 }
 
 func ReadTokenUsageDaily(ctx context.Context, owner, id, days int, now time.Time) (TokenUsageDaily, error) {

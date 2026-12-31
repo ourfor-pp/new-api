@@ -686,6 +686,73 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 	}
 }
 
+func TestSubmissionDifferenceRecoveredBeforePolling(t *testing.T) {
+	for _, status := range []model.TaskStatus{model.TaskStatusSuccess, model.TaskStatusQueued} {
+		t.Run(string(status), func(t *testing.T) {
+			db := setupTaskBillingDatabase(t)
+			user := model.User{Username: "adjusted", AffCode: "adjusted", Quota: 1000, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: "adjusted-test-key", RemainQuota: 1000, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			c := taskSubmissionTestContext()
+			info := taskSubmissionRelayInfo(nil)
+			info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
+			info.ForcePreConsume = true
+			info.RequestId = "adjusted-submit"
+			info.UserSetting.BillingPreference = "wallet_only"
+			info.UserSetting.QuotaWarningEnabled = common.GetPointer(false)
+			_, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				require.Nil(t, service.PreConsumeBilling(c, 100, info))
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-token-difference", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Model.(*model.Token); ok {
+						tx.AddError(errors.New("token write failed"))
+					}
+				}))
+				return &relay.TaskSubmitResult{UpstreamTaskID: "accepted", Platform: "plugin", Quota: 60,
+					Immediate: &relaycommon.TaskInfo{Status: string(status)}}, nil
+			})
+			require.NotNil(t, taskErr)
+			require.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+			require.NoError(t, db.Callback().Update().Remove("test:fail-token-difference"))
+			var held model.Task
+			require.NoError(t, db.First(&held).Error)
+			require.Equal(t, 100, held.Quota)
+			require.True(t, held.RefundPending)
+			assert.Empty(t, model.GetAllUnFinishSyncTasks(10))
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, 900, user.Quota)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 900, token.RemainQuota)
+
+			// Only the database survives a restart. Retry twice and replay the
+			// old session: exactly 40 must return to both balances.
+			for range 2 {
+				require.NoError(t, model.RetryPendingTaskRefunds(t.Context()))
+			}
+			info.Billing.Refund(c)
+			require.NoError(t, info.Billing.Settle(60))
+			var done model.Task
+			require.NoError(t, db.First(&done, held.ID).Error)
+			assert.Equal(t, 60, done.Quota)
+			assert.False(t, done.RefundPending)
+			assert.Equal(t, status, done.Status)
+			assert.Equal(t, status == model.TaskStatusQueued, model.HasUnfinishedSyncTasks())
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, 940, user.Quota)
+			assert.Equal(t, 60, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			var logs []model.Log
+			require.NoError(t, db.Where("type = ?", model.LogTypeConsume).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			assert.Equal(t, 60, logs[0].Quota)
+			assert.Equal(t, token.Id, logs[0].TokenId)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 940, token.RemainQuota)
+			assert.Equal(t, 60, token.UsedQuota)
+		})
+	}
+}
+
 func TestImmediateTaskSettlementRecoversRolledBackRefund(t *testing.T) {
 	for _, scenario := range []string{"wallet_only", "subscription_only", "subscription_reset", "manual_reset", "subscription_deleted"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -777,7 +844,8 @@ func TestImmediateTaskSettlementRecoversRolledBackRefund(t *testing.T) {
 			require.NoError(t, db.First(&done, held.ID).Error)
 			require.False(t, done.RefundPending)
 			assert.Zero(t, done.Quota)
-			require.NoError(t, model.RefundPendingTask(&held))
+			_, replayErr := held.SettleSubmission()
+			require.NoError(t, replayErr)
 			info.Billing.Refund(c)
 			require.NoError(t, info.Billing.Settle(0))
 			require.NoError(t, db.First(&token, token.Id).Error)

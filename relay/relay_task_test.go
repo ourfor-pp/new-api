@@ -136,6 +136,75 @@ func TestRealtimeFetchRefundsTaskItFindsFailed(t *testing.T) {
 	assert.Equal(t, 1100, user.Quota)
 }
 
+func TestRealtimeFetchPreservesTerminalSettlement(t *testing.T) {
+	db := setupRelayChannelDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Task{}, &model.User{}, &model.Token{}))
+	previousRedis, previousBatch := common.RedisEnabled, common.BatchUpdateEnabled
+	common.RedisEnabled, common.BatchUpdateEnabled = false, false
+	t.Cleanup(func() { common.RedisEnabled, common.BatchUpdateEnabled = previousRedis, previousBatch })
+	service.InitHttpClient()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1beta/operations/task-2" {
+			_, _ = w.Write([]byte(`{"name":"operations/task-2","done":true,"response":{"generateVideoResponse":{"generatedSamples":[{"video":{"uri":"https://example.com/fresh"}}]}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"name":"operations/task-1","done":false}`))
+	}))
+	t.Cleanup(server.Close)
+	channel := &model.Channel{Name: "terminal", Type: constant.ChannelTypeGemini, Key: "fixture", BaseURL: &server.URL}
+	require.NoError(t, db.Create(channel).Error)
+	user := model.User{Username: "terminal", Quota: 80}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "fixture", RemainQuota: 80, UsedQuota: 20}
+	require.NoError(t, db.Create(&token).Error)
+	task := model.Task{
+		TaskID: "held", UserId: user.Id, ChannelId: channel.Id, Status: model.TaskStatusFailure,
+		Quota: 20, RefundPending: true,
+		PrivateData: model.TaskPrivateData{
+			BillingSource: "wallet", TokenId: token.Id, Key: "fixture",
+			UpstreamTaskID: base64.RawURLEncoding.EncodeToString([]byte("operations/task-1")),
+		},
+	}
+	require.NoError(t, task.Insert())
+	stale, found, err := model.GetByTaskId(user.Id, task.TaskID)
+	require.NoError(t, err)
+	require.True(t, found)
+	_, replayErr := task.SettleSubmission()
+	require.NoError(t, replayErr)
+
+	// A reader obtained the failed task before the refund cleared its marker.
+	stale.Progress = "100%"
+	won, err := stale.UpdateWithStatus(model.TaskStatusFailure)
+	require.NoError(t, err)
+	assert.False(t, won)
+	require.NoError(t, model.RetryPendingTaskRefunds(t.Context()))
+	require.NoError(t, db.First(&user, user.Id).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 100, user.Quota)
+	assert.Equal(t, 100, token.RemainQuota)
+	assert.Zero(t, token.UsedQuota)
+
+	// An older upstream status cannot reopen a terminal task or change the
+	// response shape of the native video query.
+	assert.JSONEq(t, `{"code":"success","message":"","data":{"error":null,"format":"mp4","metadata":null,"status":"failed","task_id":"held","url":""}}`, string(tryRealtimeFetch(stale, false)))
+	assert.Nil(t, tryRealtimeFetch(stale, true))
+	assert.EqualValues(t, model.TaskStatusFailure, stale.Status)
+	assert.False(t, model.HasUnfinishedSyncTasks())
+	assert.False(t, model.HasPendingTaskRefunds())
+
+	success := &model.Task{TaskID: "done", ChannelId: channel.Id, Status: model.TaskStatusSuccess,
+		PrivateData: model.TaskPrivateData{Key: "fixture", UpstreamTaskID: task.PrivateData.UpstreamTaskID, ResultURL: "https://example.com/video"}}
+	assert.JSONEq(t, `{"code":"success","message":"","data":{"error":null,"format":"mp4","metadata":null,"status":"succeeded","task_id":"done","url":"https://example.com/video"}}`, string(tryRealtimeFetch(success, false)))
+	success.PrivateData.UpstreamTaskID = base64.RawURLEncoding.EncodeToString([]byte("operations/task-2"))
+	require.NoError(t, success.Insert())
+	success.Quota = 20
+	assert.Nil(t, tryRealtimeFetch(success, true))
+	assert.True(t, strings.HasSuffix(success.GetResultURL(), "/v1/videos/done/content"), success.GetResultURL())
+	var stored model.Task
+	require.NoError(t, db.First(&stored, success.ID).Error)
+	assert.Zero(t, stored.Quota)
+}
+
 func TestApplyChannelPinPreservesOriginTasksAndRetryMode(t *testing.T) {
 	database := setupRelayChannelDB(t)
 	channel := &model.Channel{Name: "origin-channel", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeDoubaoVideo}

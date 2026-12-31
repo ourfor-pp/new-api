@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -19,12 +20,18 @@ import (
 // 不持有跨令牌全局锁，缓存故障不会阻塞其他客户的正常消费。
 var tokenQuotaBarriers sync.Map
 
-func tokenQuotaBarrier(id int) *sync.Mutex {
+type tokenQuotaLock struct {
+	sync.Mutex
+	// A failed Redis write must not leave the previous balance usable.
+	version atomic.Uint64
+}
+
+func tokenQuotaBarrier(id int) *tokenQuotaLock {
 	if barrier, ok := tokenQuotaBarriers.Load(id); ok {
-		return barrier.(*sync.Mutex)
+		return barrier.(*tokenQuotaLock)
 	}
-	barrier, _ := tokenQuotaBarriers.LoadOrStore(id, &sync.Mutex{})
-	return barrier.(*sync.Mutex)
+	barrier, _ := tokenQuotaBarriers.LoadOrStore(id, &tokenQuotaLock{})
+	return barrier.(*tokenQuotaLock)
 }
 
 var tokenCreditID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,96}$`)
@@ -81,10 +88,6 @@ func createTokenQuotaChange(ctx context.Context, owner, tokenID int, input Token
 	barrier := tokenQuotaBarrier(tokenID)
 	barrier.Lock()
 	defer barrier.Unlock()
-	// 批量消费先按原增量落库，独立于购买事务，避免提交回执不明时重复结转消费。
-	if err = flushTokenQuotaBatch(tokenID); err != nil {
-		return TokenCredit{}, false, err
-	}
 	var op TokenCredit
 	created := false
 	// SQLite 忙锁及并发唯一约束冲突均重跑完整事务，绝不在事务外补加额度。
@@ -167,6 +170,7 @@ func GetTokenCredit(ctx context.Context, owner, tokenID int, operationID string)
 }
 
 func syncTokenCredit(ctx context.Context, op *TokenCredit) error {
+	tokenQuotaBarrier(op.TokenID).version.Add(1)
 	if common.RedisEnabled {
 		if err := syncTokenCreditCache(ctx, op); err != nil {
 			return err
@@ -198,68 +202,20 @@ func syncTokenCreditCache(ctx context.Context, op *TokenCredit) error {
 		// before clearing the hash so delayed readers cannot republish it.
 		return invalidateTokenCacheForMutation(token.Key)
 	}
-	pending := []TokenCredit{}
-	if err := DB.WithContext(ctx).Where("token_id = ? AND credit_revision <= ?", op.TokenID, op.CreditRevision).Order("credit_revision").Find(&pending).Error; err != nil {
+	// Replaying a receipt publishes the latest committed balance, including
+	// any subsequent debits. Never apply a historical delta to a cached value.
+	result, err := cacheInitToken(token)
+	if err != nil {
 		return err
 	}
-	// 冷缓存须先持久化尚未完成的消费，旧数据库读取不得回填。
-	if exists, e := common.RDB.Exists(ctx, getTokenCacheKey(token.Key)).Result(); e != nil {
-		return e
-	} else if exists == 0 {
-		if e = flushTokenQuotaBatch(token.Id); e != nil {
-			return e
-		}
-		if e = DB.WithContext(ctx).Where("id = ?", token.Id).First(&token).Error; e != nil {
-			return e
-		}
-		if _, e = cacheInitToken(token); e != nil {
-			return e
-		}
-	}
-	const script = `
-if redis.call('EXISTS',KEYS[1]) == 0 then return -1 end
-local revision=tonumber(redis.call('HGET',KEYS[1],'CreditRevision') or '0')
-local target=tonumber(ARGV[1])
-if revision >= target then redis.call('SET',KEYS[2],revision); return 1 end
-if revision + 1 ~= target then return -2 end
-redis.call('HINCRBY',KEYS[1],'RemainQuota',ARGV[2])
-redis.call('HSET',KEYS[1],'CreditRevision',ARGV[1])
-if ARGV[5] == 'false' and tonumber(redis.call('HGET',KEYS[1],'RemainQuota') or '0') > 0 and tonumber(redis.call('HGET',KEYS[1],'Status') or '0') == tonumber(ARGV[3]) then redis.call('HSET',KEYS[1],'Status',ARGV[4]) end
-redis.call('SET',KEYS[2],ARGV[1])
-return 1`
-	for _, credit := range pending {
-		result, e := common.RDB.Eval(ctx, script, []string{getTokenCacheKey(token.Key), getTokenCreditRevisionKey(token.Key)}, credit.CreditRevision, credit.QuotaDelta, common.TokenStatusExhausted, common.TokenStatusEnabled, strconv.FormatBool(credit.Administrative)).Int()
-		if e != nil {
-			return e
-		}
-		if result != 1 {
-			return errors.New("充值缓存等待同步")
-		}
-	}
-	// Refresh signed metadata after changing the revision/status; retain
-	// Redis quota counters, including concurrent consumption.
-	if _, err := cacheInitToken(token); err != nil {
-		return err
+	if result == 0 {
+		return errors.New("充值缓存等待同步")
 	}
 	return nil
 }
 
 func getTokenCreditRevisionKey(key string) string {
 	return "token:credit-revision:{" + getTokenCacheKey(key) + "}"
-}
-
-func flushTokenQuotaBatch(id int) error {
-	batchUpdateLocks[BatchUpdateTypeTokenQuota].Lock()
-	defer batchUpdateLocks[BatchUpdateTypeTokenQuota].Unlock()
-	pending := batchUpdateStores[BatchUpdateTypeTokenQuota][id]
-	if pending == 0 {
-		return nil
-	}
-	if err := increaseTokenQuota(id, pending); err != nil {
-		return err
-	}
-	delete(batchUpdateStores[BatchUpdateTypeTokenQuota], id)
-	return nil
 }
 
 func InitTokenCreditRecovery() {
@@ -284,13 +240,4 @@ func recoverPendingTokenCredits() {
 		cancel()
 		barrier.Unlock()
 	}
-}
-
-// 调用方已持有对应令牌的同步锁，冷缓存读取前先合并尚未落库的消费。
-func flushTokenQuotaBatchByKey(key string) error {
-	var token Token
-	if err := DB.Select("id").Where(commonKeyCol+" = ?", key).First(&token).Error; err != nil {
-		return err
-	}
-	return flushTokenQuotaBatch(token.Id)
 }
