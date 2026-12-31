@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -237,4 +238,118 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 		_, listed := service.AccessTokenVerificationScope(scope)
 		assert.True(t, listed, "verification scope %s has no access token rule", scope)
 	}
+}
+
+func TestStatisticsRouteScopesAndCoverage(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Log{}, &model.TokenCredit{}))
+	oldLimit, oldConsume := common.SearchRateLimitEnable, common.LogConsumeEnabled
+	common.SearchRateLimitEnable, common.LogConsumeEnabled = false, true
+	t.Cleanup(func() { common.SearchRateLimitEnable, common.LogConsumeEnabled = oldLimit, oldConsume })
+	engine := gin.New()
+	SetApiRouter(engine)
+	newActor := func(name string, role int, scopes ...string) (int, string) {
+		t.Helper()
+		u := model.User{Username: name, AffCode: name, Role: role, Group: "default", Status: common.UserStatusEnabled}
+		require.NoError(t, model.DB.Create(&u).Error)
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		pat := model.UserAccessToken{Name: name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+		require.NoError(t, pat.SetScopes(scopes))
+		require.NoError(t, model.CreateUserAccessToken(u.Id, &pat, service.AccessTokenMaxPerUser))
+		return u.Id, raw
+	}
+	alice, own := newActor("stat1", common.RoleCommonUser, "usage:read")
+	bob, admin := newActor("stat2", common.RoleRootUser, "log:read", "usage:read", "channel:read", "token_credit:read", "api_key:read")
+	_, profile := newActor("stat3", common.RoleRootUser, "profile:read")
+	operator, token := newActor("stat4", common.RoleRootUser, "token_usage:read")
+	_, site := newActor("stat5", common.RoleCommonUser, "log:read")
+	require.NoError(t, model.DB.Create(&[]model.Log{
+		{Type: model.LogTypeConsume, CreatedAt: 1000, UserId: alice, TokenId: 10, ChannelId: 5, Quota: 14, RequestId: "a"},
+		{Type: model.LogTypeConsume, CreatedAt: 1010, UserId: bob, TokenId: 20, ChannelId: 6, Quota: 200, RequestId: "b"},
+		{Type: model.LogTypeConsume, CreatedAt: 1010, UserId: operator, TokenId: 30, ChannelId: 7, Quota: 12, RequestId: "managed"},
+		{Type: model.LogTypeRefund, CreatedAt: 1010, UserId: alice, TokenId: 10, Quota: 7},
+		{Type: model.LogTypeConsume, CreatedAt: 1020, UserId: alice, TokenId: 10, Quota: 1100},
+	}).Error)
+	call := func(key, path, body string, want int) string {
+		t.Helper()
+		method := http.MethodPost
+		if body == "" {
+			method = http.MethodGet
+		}
+		req := httptest.NewRequest(method, "/api/stats/v1/"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		require.Equal(t, want, w.Code, w.Body.String())
+		assert.Contains(t, w.Header().Get("Cache-Control"), "no-store")
+		return w.Body.String()
+	}
+	const span = `"range":{"start":1000,"end":1020}`
+	const usage = `{` + span + `,"queries":[{"id":"usage","dataset":"consumption","metrics":["quota","consumption_count"]}]}`
+	const all = `{"scope":"all",` + span + `,"queries":[{"id":"usage","dataset":"consumption","metrics":["quota","consumption_count"]}]}`
+	call("", "capabilities", "", 401)
+	call(profile, "query", usage, 403)
+	call(site, "query", all, 403)
+	call(own, "query", all, 403)
+	// Filter limits are global. Only permitted fields should appear in
+	// a dataset's available dimensions, filters and activity entities.
+	for _, tc := range []struct {
+		key, path string
+		channel   bool
+	}{
+		{own, "capabilities", false},
+		{admin, "capabilities?scope=all", true},
+	} {
+		var envelope struct {
+			Data struct {
+				Datasets map[string]struct {
+					Dimensions []string `json:"dimensions"`
+					Filters    []string `json:"filters"`
+					Entities   []string `json:"activity_entities"`
+				} `json:"datasets"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(call(tc.key, tc.path, "", 200), &envelope))
+		require.Contains(t, envelope.Data.Datasets, "consumption")
+		for name, fields := range envelope.Data.Datasets {
+			if name == "adjustment" {
+				continue
+			}
+			assert.Equal(t, tc.channel, slices.Contains(fields.Dimensions, "channel_id"), name)
+			assert.Equal(t, tc.channel, slices.Contains(fields.Filters, "channel_ids"), name)
+			if name == "consumption" {
+				assert.Equal(t, tc.channel, slices.Contains(fields.Entities, "channel"))
+			}
+		}
+	}
+	assert.Contains(t, call(own, "query", usage, 200), `"quota":"14"`)
+	assert.Contains(t, call(admin, "query", all, 200), `"quota":"226"`)
+	assert.Contains(t, call(admin, "query", usage, 200), `"quota":"200"`)
+	call(own, "query", strings.Replace(usage, `"metrics"`, `"group_by":["channel_id"],"metrics"`, 1), 403)
+	call(own, "query", strings.Replace(usage, `"metrics"`, `"filters":{"user_ids":[`+strconv.Itoa(bob)+`]},"metrics"`, 1), 403)
+	call(own, "query", strings.Replace(usage, `"metrics"`, `"filters":{"token_id":[10]},"metrics"`, 1), 400)
+	call(own, "query", strings.Replace(usage, `"metrics"`, `"filters":{"token_ids":[]},"metrics"`, 1), 400)
+	call(own, "query", usage+" {}", 400)
+	call(own, "query", strings.Repeat(" ", 66000)+usage, 413)
+	call(own, "query", `{`+span+`,"queries":[{"id":"adj","dataset":"adjustment","metrics":["quota_delta"]}]}`, 403)
+	call(own, "query", `{`+span+`,"queries":[{"id":"a","dataset":"refund","metrics":["refund_count"]},{"id":"a","dataset":"errors","metrics":["error_count"]}]}`, 400)
+	assert.NotContains(t, call(admin, "capabilities?scope=all", "", 200), `"adjustment"`)
+	assert.Contains(t, call(admin, "capabilities", "", 200), `"adjustment"`)
+	call(admin, "query", `{"scope":"all",`+span+`,"queries":[{"id":"adj","dataset":"adjustment","metrics":["quota_delta"]}]}`, 403)
+	call(admin, "activity", `{"scope":"all",`+span+`,"mode":"inactive","entity":"token"}`, 403)
+	call(own, "activity", `{`+span+`,"mode":"inactive","entity":"token"}`, 403)
+	assert.Contains(t, call(own, "activity", `{`+span+`,"mode":"recent_distinct","entity":"token","include_last_event":true}`, 200), `"request_id":"a"`)
+	assert.NotContains(t, call(own, "events", `{`+span+`,"dataset":"consumption"}`, 200), "channel_id")
+	call(token, "events", `{`+span+`,"scope":"token","dataset":"consumption"}`, 403)
+	call(token, "query", usage, 403)
+	managed := strings.Replace(usage, `"range"`, `"scope":"token","range"`, 1)
+	call(token, "query", managed, 403)
+	assert.Contains(t, call(token, "query", strings.Replace(managed, `"metrics"`, `"filters":{"token_ids":[10,30]},"metrics"`, 1), 200), `"quota":"12"`)
+	common.LogConsumeEnabled = false
+	assert.Contains(t, call(own, "query", usage, 503), "stats_not_ready")
 }

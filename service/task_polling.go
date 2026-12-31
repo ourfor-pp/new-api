@@ -81,6 +81,11 @@ func reportFinalTask(task *model.Task) {
 // reportFailedTasks reports tasks failed in one bulk update with reason.
 func reportFailedTasks(tasks []*model.Task, reason string) {
 	now := time.Now().Unix()
+	// The legacy batch write has no per-task CAS result. It cannot establish
+	// which logical requests this worker actually transitioned.
+	if len(tasks) > 0 {
+		model.MarkStatsQualityGap()
+	}
 	for _, task := range tasks {
 		if task == nil || task.PrivateData.RequestPlugins == nil {
 			continue
@@ -137,6 +142,7 @@ func sweepTimedOutTasks(ctx context.Context) {
 			continue
 		}
 		timedOutCount++
+		perfmetrics.RecordQualityTask(task, nil)
 		if !isLegacy && task.Quota != 0 {
 			RefundTaskQuota(ctx, task, reason)
 		}
@@ -706,6 +712,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 
 // finalizeTerminalTask 终态统一收尾（状态 CAS 赢家调用，恰好一次）：采样 + 结算 + 失败兜底退款。
 func finalizeTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) {
+	perfmetrics.RecordQualityTask(task, taskResult)
 	perfmetrics.RecordTaskResult(task, taskResult)
 	billingSettled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
 	if task.Status == model.TaskStatusFailure && !billingSettled && task.Quota != 0 {

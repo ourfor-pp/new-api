@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -92,6 +93,7 @@ func doVolcSpeechRequestURL(adaptor *Adaptor, c *gin.Context, info *relaycommon.
 		_ = request.Body.Close()
 		return nil, fmt.Errorf("failed to create volcengine speech client: %w", err)
 	}
+	perfmetrics.MarkQualityDispatch(c)
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("volcengine speech request failed: %w", err)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/gin-gonic/gin"
 )
 
 type accessTokenRuleKind int
@@ -250,7 +251,13 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/redemption/:id":     accessTokenScopeRule("redemption:write"),
 
 	// router/api-router.go: /api/audit, /api/log, /api/data
-	"GET /api/audit/self":                       accessTokenScopeRule("usage:read"),
+	"GET /api/audit/self": accessTokenScopeRule("usage:read"),
+	// These routes check the requested scope, dataset and dimensions together
+	// after dashboard authentication and strict decoding of the request.
+	"GET /api/stats/v1/capabilities":            accessTokenAnyRule,
+	"POST /api/stats/v1/query":                  accessTokenAnyRule,
+	"POST /api/stats/v1/events":                 accessTokenAnyRule,
+	"POST /api/stats/v1/activity":               accessTokenAnyRule,
 	"GET /api/log/":                             accessTokenScopeRule("log:read"),
 	"GET /api/log/stat":                         accessTokenScopeRule("log:read"),
 	"GET /api/log/self/stat":                    accessTokenScopeRule("usage:read"),
@@ -386,4 +393,20 @@ func (rule accessTokenRouteRule) Kind() string {
 		return "session"
 	}
 	return ""
+}
+
+// DashboardScopeGranted applies additional data-dependent restrictions after
+// UserAuth. Legacy dashboard credentials retain their existing role boundary.
+func DashboardScopeGranted(c *gin.Context, scope string) bool {
+	if c.GetInt("id") <= 0 {
+		return false
+	}
+	if !c.GetBool("use_access_token") {
+		return true
+	}
+	lookup := requestAccessTokenLookup(c)
+	if lookup == nil || lookup.err != nil || lookup.user == nil || lookup.user.Id != c.GetInt("id") {
+		return false
+	}
+	return lookup.legacy || lookup.token != nil && service.AccessTokenScopeGranted(lookup.token.GetScopes(), scope)
 }

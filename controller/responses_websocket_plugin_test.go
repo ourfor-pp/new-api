@@ -57,7 +57,7 @@ func TestResponsesWebSocketRunsRequestPlugins(t *testing.T) {
 
 	usage := `"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}`
 	received := make(chan string, 8)
-	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.001))`, func(ws *websocket.Conn, _ *http.Request) {
 		send := func(event string) bool {
 			return assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event)))
 		}
@@ -80,6 +80,8 @@ func TestResponsesWebSocketRunsRequestPlugins(t *testing.T) {
 					}
 				}
 				send(`{"type":"response.completed","response":{"id":"` + id + `","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"a bad word"}]}],` + usage + `}}`)
+			case text == "terminal only":
+				send(`{"type":"response.completed","response":{"id":"` + id + `","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"say stopword now"}]}],` + usage + `}}`)
 			case strings.Contains(text, "stop"):
 				if !send(`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"say stopword now"}`) {
 					return
@@ -95,6 +97,13 @@ func TestResponsesWebSocketRunsRequestPlugins(t *testing.T) {
 			}
 		}
 	})
+	var stopQuality func()
+	if common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+		t.Setenv("STATS_QUALITY_ENABLED", "true")
+		require.NoError(t, model.MigrateStatsQuality(model.LOG_DB))
+		stopQuality = model.StartStatsQuality()
+		t.Cleanup(stopQuality)
+	}
 	client := fixture.client
 	create := func(input string) {
 		require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"`+input+`"}`)))
@@ -148,6 +157,15 @@ func TestResponsesWebSocketRunsRequestPlugins(t *testing.T) {
 	assert.Equal(t, "resp_2", stopped["response_id"])
 	assert.Equal(t, "response_rejected", stopped["error"].(map[string]any)["code"])
 
+	// The upstream can also complete before a plugin sees any text to check.
+	create("terminal only")
+	upstream()
+	assert.Equal(t, "response.created", readResponsesWSTestEvent(t, client)["type"])
+	blocked := readResponsesWSTestEvent(t, client)
+	require.Equal(t, "error", blocked["type"])
+	assert.Equal(t, float64(http.StatusBadRequest), blocked["status"])
+	assert.Equal(t, "response_rejected", blocked["error"].(map[string]any)["code"])
+
 	// The connection still serves the next create.
 	create("hello")
 	upstream()
@@ -155,11 +173,35 @@ func TestResponsesWebSocketRunsRequestPlugins(t *testing.T) {
 	assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, client)["type"])
 
 	fixture.closeAndWait(t)
-	assertResponsesWSAccounting(t, fixture, []int{1000, 1000, 1000})
+	assertResponsesWSAccounting(t, fixture, []int{500, 500, 500, 500})
+	if stopQuality != nil {
+		stopQuality()
+		var events []model.StatsQualityEvent
+		require.NoError(t, model.LOG_DB.Order("request_id, attempt").Find(&events).Error)
+		want := []struct {
+			call, attempt int
+			outcome       string
+		}{
+			{0, 0, "rejected"},
+			{1, 0, "success"}, {1, 1, "success"},
+			{2, 0, "rejected"}, {2, 1, "cancelled"},
+			{3, 0, "rejected"}, {3, 1, "success"},
+			{4, 0, "success"}, {4, 1, "success"},
+		}
+		require.Len(t, events, len(want))
+		for i, event := range events {
+			assert.Equal(t, fmt.Sprintf("responses-ws-billing-ws-%d", want[i].call), event.RequestID)
+			assert.Equal(t, want[i].attempt, event.Attempt)
+			assert.True(t, event.IsStream, event.RequestID)
+			assert.Equal(t, want[i].outcome, event.Outcome, event.RequestID)
+			assert.Equal(t, want[i].outcome == "success", event.TTFTMS != nil, "first response for %s attempt %d", event.RequestID, event.Attempt)
+		}
+	}
 	var logs []model.Log
 	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Order("id").Find(&logs).Error)
 	for index, want := range []string{
 		`[{"plugin":"rp-ws","stage":"ingress","changes":[{"op":"replace","path":"input","value":"my [redacted] plan"}]},{"plugin":"rp-ws","stage":"reply","masked":1,"findings":[{"category":"word","count":1}]}]`,
+		`[{"plugin":"rp-ws","stage":"reply","rejected":{"code":"reply.blocked"}}]`,
 		`[{"plugin":"rp-ws","stage":"reply","rejected":{"code":"reply.blocked"}}]`,
 		``,
 	} {

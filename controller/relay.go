@@ -95,6 +95,11 @@ func relayWithImageAttempt(c *gin.Context, relayFormat types.RelayFormat, imageA
 	}
 
 	var relayInfo *relaycommon.RelayInfo
+	if imageAttempt == nil && model.StatsQualityEnabled() && relayFormat != types.RelayFormatOpenAIRealtime &&
+		relayFormat != types.RelayFormatOpenAIAlphaSearch && relayFormat != types.RelayFormatDeepSeekTools {
+		perfmetrics.BeginQuality(c)
+		defer perfmetrics.EndQuality(c, &relayInfo, &newAPIError)
+	}
 	var ingressRecord []relaycommon.RequestPluginRecord
 	// Registered first so that it runs last: the request plugins' report
 	// hooks receive the request once the client has the whole response and
@@ -223,6 +228,7 @@ func relayWithImageAttempt(c *gin.Context, relayFormat types.RelayFormat, imageA
 	relayInfo.LastError = nil
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+		perfmetrics.BeginQualityAttempt(c)
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
 		relayInfo.PerformanceOutputTokens = 0
@@ -268,6 +274,8 @@ func relayWithImageAttempt(c *gin.Context, relayFormat types.RelayFormat, imageA
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		finishReply()
+		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		perfmetrics.EndQualityAttempt(c, relayInfo, newAPIError)
 
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
@@ -275,7 +283,6 @@ func relayWithImageAttempt(c *gin.Context, relayFormat types.RelayFormat, imageA
 			return
 		}
 
-		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
 		remaining := common.RetryTimes - retryParam.GetRetry()
@@ -631,12 +638,17 @@ func executeTaskSubmissionWith(
 	return executeTaskSubmissionAttempt(c, relayInfo, submit, nil)
 }
 
-func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayInfo, submit taskSubmitAttempt, imageAttempt *imageChannelAttempt) (*taskSubmissionOutcome, *taskdto.TaskError) {
+func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayInfo, submit taskSubmitAttempt, imageAttempt *imageChannelAttempt) (outcome *taskSubmissionOutcome, taskErr *taskdto.TaskError) {
+	if imageAttempt == nil && model.StatsQualityEnabled() {
+		var qualityErr *types.NewAPIError
+		perfmetrics.BeginQuality(c)
+		defer perfmetrics.EndQuality(c, &relayInfo, &qualityErr)
+		defer func() { qualityErr = taskSubmissionAPIError(taskErr) }()
+	}
 	policy := service.RequestPolicy(c)
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
 	var result *relay.TaskSubmitResult
-	var taskErr *taskdto.TaskError
 	durable := false
 	stage := "start"
 	defer func() {
@@ -704,6 +716,7 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 	}
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+		perfmetrics.BeginQualityAttempt(c)
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		if imageAttempt != nil {
 			relayInfo.RetryIndex = imageAttempt.index
@@ -754,6 +767,12 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
+		taskAPIError := taskSubmissionAPIError(taskErr)
+		if result != nil {
+			perfmetrics.EndQualityTaskAttempt(c, relayInfo, taskAPIError, result.Platform, result.Immediate)
+		} else {
+			perfmetrics.EndQualityAttempt(c, relayInfo, taskAPIError)
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -764,7 +783,6 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 			break
 		}
 
-		taskAPIError := taskSubmissionAPIError(taskErr)
 		relayInfo.LastError = taskAPIError
 		remaining := common.RetryTimes - retryParam.GetRetry()
 		if imageAttempt != nil {
@@ -896,6 +914,7 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 			logger.LogWarn(c, common.LogText("task plugin route %s %s declares retainResult: false but returned an asynchronous result; retaining task %s", pinned.Route.Method, pinned.Route.Path, task.TaskID))
 		}
 	}
+	perfmetrics.PrepareQualityTask(c, task, relayInfo)
 	diagnostics.insertStart(task)
 	if insertErr := task.InsertWithContext(c.Request.Context(), insertOmits...); insertErr != nil {
 		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
@@ -913,6 +932,7 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 		return nil, taskErr
 	}
 	durable = true
+	perfmetrics.QualityTaskCreated(c, task, result.Immediate)
 	requestplugin.TaskCreated(c)
 	if immediateTerminal {
 		// Reported once settled, whatever the settlement did.

@@ -15,9 +15,11 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
@@ -684,6 +686,80 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 	}
 }
 
+func TestStatsQualityTaskRetryWithoutChannel(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypeSQLite))
+	db := setupTaskBillingDatabase(t)
+	require.NoError(t, db.AutoMigrate(&model.Ability{}))
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	t.Setenv("STATS_QUALITY_ENABLED", "true")
+	require.NoError(t, model.MigrateStatsQuality(db))
+	stop := model.StartStatsQuality()
+	t.Cleanup(stop)
+	previous := common.RetryTimes
+	common.RetryTimes = 1
+	t.Cleanup(func() { common.RetryTimes = previous })
+
+	c := taskSubmissionTestContext()
+	c.Set(common.RequestIdKey, "retry-no-channel")
+	common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+	info := taskSubmissionRelayInfo(nil)
+	info.TokenGroup = "default"
+	_, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		perfmetrics.MarkQualityDispatch(c)
+		// The first channel was pinned. The retry must select from the
+		// empty ability table, leaving Gin's original channel untouched.
+		info.LockedChannel = nil
+		return nil, service.TaskErrorWrapperLocal(errors.New("invalid upstream response"), "parse_error", http.StatusBadGateway)
+	})
+	require.NotNil(t, taskErr)
+	require.Equal(t, "get_channel_failed", taskErr.Code)
+	assert.Equal(t, 1, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
+	stop()
+	var rows []model.StatsQualityEvent
+	require.NoError(t, db.Order("attempt").Find(&rows).Error)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "failure", rows[0].Outcome)
+	assert.Zero(t, rows[0].ChannelID)
+	assert.Zero(t, rows[0].Retries)
+	assert.Zero(t, rows[0].ChannelSwitches)
+	assert.Equal(t, 1, rows[1].ChannelID)
+	assert.Equal(t, "failure", rows[1].Outcome)
+}
+
+func TestStatsQualityExcludesStandaloneTools(t *testing.T) {
+	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypeSQLite))
+	db := setupTaskBillingDatabase(t)
+	t.Setenv("STATS_QUALITY_ENABLED", "true")
+	require.NoError(t, model.MigrateStatsQuality(db))
+	stop := model.StartStatsQuality()
+	t.Cleanup(stop)
+	for _, tc := range []struct {
+		path   string
+		format kittypes.RelayFormat
+	}{
+		{"/v1/alpha/search", kittypes.RelayFormatOpenAIAlphaSearch},
+		{"/v1/tools/search", kittypes.RelayFormatDeepSeekTools},
+		{"/v1/tools/fetch", kittypes.RelayFormatDeepSeekTools},
+		{"/v1/chat/completions", kittypes.RelayFormatOpenAI},
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set(common.RequestIdKey, tc.path)
+		c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("{"))
+		c.Request.Header.Set("Content-Type", "application/json")
+		Relay(c, tc.format)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	}
+	stop()
+	var rows []model.StatsQualityEvent
+	require.NoError(t, db.Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "/v1/chat/completions", rows[0].RequestID)
+	assert.Equal(t, "rejected", rows[0].Outcome)
+}
+
 // Exercise real route preparation, channel re-pinning and wallet/token/
 // subscription accounting. Only selection of the second channel is
 // deterministic here.
@@ -825,6 +901,14 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 			info.UserGroup, info.OriginModelName = "default", "document-model"
 			info.UserSetting.BillingPreference = tc.billingPref
 			info.PublicTaskID, info.LockedChannel = model.GenerateTaskID(), &channels[0]
+			var stopQuality func()
+			if tc.status == http.StatusBadRequest && common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+				c.Set(common.RequestIdKey, info.RequestId)
+				t.Setenv("STATS_QUALITY_ENABLED", "true")
+				require.NoError(t, model.MigrateStatsQuality(db))
+				stopQuality = model.StartStatsQuality()
+				t.Cleanup(stopQuality)
+			}
 			outcome, taskErr := executeTaskSubmissionWith(c, info, func(ctx *gin.Context, ri *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 				if ri.RetryIndex == 1 && tc.status == 0 {
 					return nil, service.TaskErrorWrapperLocal(errors.New("local failure"), "local", 500)
@@ -842,6 +926,15 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 				expectedCalls = 1
 			}
 			require.Equal(t, expectedCalls, calls.Load(), "%+v", taskErr)
+			if stopQuality != nil {
+				stopQuality()
+				var rows []model.StatsQualityEvent
+				require.NoError(t, db.Where("request_id = ?", info.RequestId).Order("attempt").Find(&rows).Error)
+				require.Len(t, rows, 3)
+				assert.Equal(t, "rejected", rows[0].Outcome)
+				assert.Equal(t, "failure", rows[1].Outcome)
+				assert.Equal(t, "rejected", rows[2].Outcome)
+			}
 			var tasks int64
 			require.NoError(t, db.Model(&model.Task{}).Where("user_id = ?", user.Id).Count(&tasks).Error)
 			if tc.status == 200 {

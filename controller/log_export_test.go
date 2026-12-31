@@ -25,6 +25,41 @@ import (
 	"gorm.io/gorm"
 )
 
+type statsWriteProbe struct {
+	gin.ResponseWriter
+	onWrite func()
+}
+
+func (w statsWriteProbe) Write(data []byte) (int, error) {
+	w.onWrite()
+	return w.ResponseWriter.Write(data)
+}
+
+func TestStatsQuerySlotReleasedBeforeResponseWrite(t *testing.T) {
+	request := func() (*gin.Context, *httptest.ResponseRecorder) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/stats/v1/capabilities", nil)
+		c.Set("id", 71)
+		c.Set("role", common.RoleRootUser)
+		return c, rec
+	}
+	other := func() int {
+		c, rec := request()
+		serveStats(c, "self", func(context.Context, model.StatsAccess, string) (any, error) { return true, nil })
+		return rec.Code
+	}
+	c, rec := request()
+	var duringWrite int
+	c.Writer = statsWriteProbe{c.Writer, func() { duringWrite = other() }}
+	serveStats(c, "self", func(context.Context, model.StatsAccess, string) (any, error) {
+		assert.Equal(t, http.StatusTooManyRequests, other())
+		return true, nil
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, http.StatusOK, duringWrite)
+}
+
 // callLogHandler runs a log handler as the given user and returns the JSON
 // lines of the response.
 func callLogHandler(t *testing.T, handler gin.HandlerFunc, userId int, role int, query string) []map[string]any {
@@ -154,12 +189,109 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, true, all[3]["success"])
 
 			t.Run("usage statistics", verifyLogStatsUserScope)
+			if tc.kind != "clickhouse" {
+				t.Run("event pages", verifyStatsEventPages)
+			}
 
 			t.Run("database outage", func(t *testing.T) {
 				verifyDatabaseOutageResponses(t, query)
 			})
 		})
 	}
+}
+
+func verifyStatsEventPages(t *testing.T) {
+	t.Helper()
+	previous := common.LogConsumeEnabled
+	common.LogConsumeEnabled = true
+	t.Cleanup(func() { common.LogConsumeEnabled = previous })
+	const failure = `{"status_code":429,"error_type":"rate_limit","error_code":"busy","admin_info":{"debug":"private"}}`
+	logs := []model.Log{
+		{UserId: 71, CreatedAt: 205, Type: model.LogTypeConsume, RequestId: "first"},
+		{UserId: 71, CreatedAt: 200, Type: model.LogTypeConsume, RequestId: "late", Quota: 30},
+		{UserId: 71, CreatedAt: 230, Type: model.LogTypeError, RequestId: "error-1", ModelName: "m", ChannelId: 9, Other: failure},
+		{UserId: 71, CreatedAt: 230, Type: model.LogTypeError, RequestId: "error-2", ModelName: "m", ChannelId: 9, Other: failure},
+		{UserId: 71, CreatedAt: 240, Type: model.LogTypeError, RequestId: "other-model", ModelName: "n", Other: failure},
+		{UserId: 71, CreatedAt: 241, Type: model.LogTypeError, RequestId: "unknown-status", ModelName: "m"},
+		{UserId: 72, CreatedAt: 245, Type: model.LogTypeError, RequestId: "other-user", ModelName: "m", Other: failure},
+	}
+	require.NoError(t, model.LOG_DB.Create(&logs).Error)
+	filter := model.LogFilter{Type: model.LogTypeConsume, StartTimestamp: 200, EndTimestamp: 205}
+	// Even if recent IDs are all unrelated, self still returns the full
+	// count and sorts by insertion ID. Both legacy boundaries are inclusive.
+	items, total, err := model.GetUserLogsContext(t.Context(), 71, filter, 0, 1)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, total)
+	require.Len(t, items, 1)
+	assert.Equal(t, "late", items[0].RequestId)
+	assert.Equal(t, 1, items[0].Id)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = model.GetUserLogsContext(ctx, 71, filter, 0, 1)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	access := model.StatsAccess{Owner: 71, Actor: 71, MaxRange: 3600}
+	req := model.StatsEventRequest{
+		Dataset: "errors", Range: model.StatsRange{Start: 200, End: 250},
+		Filters:  model.StatsFilters{Models: []string{"m"}, StatusCodes: []int{429}, ErrorCodes: []string{"busy"}},
+		PageSize: 1, IncludeTotal: true, IncludeOutcome: true,
+	}
+	readPage := func(req model.StatsEventRequest) (map[string]any, map[string]any) {
+		t.Helper()
+		data, err := model.StatsEvents(t.Context(), access, req)
+		require.NoError(t, err)
+		result := data.(map[string]any)
+		events := result["items"].([]map[string]any)
+		require.Len(t, events, 1)
+		return events[0], result["page"].(map[string]any)
+	}
+	item, page := readPage(req)
+	assert.Equal(t, "error-2", item["request_id"])
+	assert.Equal(t, 429, item["status_code"])
+	assert.NotContains(t, item, "channel_id")
+	assert.NotContains(t, item, "other")
+	assert.NotContains(t, item, "id")
+	assert.Contains(t, item, "final_outcome")
+	assert.Nil(t, item["final_outcome"])
+	assert.Equal(t, "2", page["total"])
+	require.Equal(t, true, page["has_more"])
+	req.Cursor = page["next_cursor"].(string)
+	item, page = readPage(req)
+	assert.Equal(t, "error-1", item["request_id"])
+	assert.Equal(t, "2", page["total"])
+	assert.Equal(t, false, page["has_more"])
+	for _, invalid := range []model.StatsAccess{
+		{Owner: 72, Actor: 72, MaxRange: 3600},
+		{Owner: 71, Actor: 71, MaxRange: 3600, Channel: true},
+	} {
+		_, err := model.StatsEvents(t.Context(), invalid, req)
+		assert.ErrorIs(t, err, model.ErrStatsCursor)
+	}
+	req.Order = "asc"
+	_, err = model.StatsEvents(t.Context(), access, req)
+	assert.ErrorIs(t, err, model.ErrStatsCursor)
+	req.Cursor = ""
+	// A model-only query goes straight to the keyset, including missing
+	// status codes. The count always covers the whole range.
+	req.Filters = model.StatsFilters{Models: []string{"m"}}
+	item, page = readPage(req)
+	assert.Equal(t, "error-1", item["request_id"])
+	assert.Equal(t, "3", page["total"])
+	req.Cursor = page["next_cursor"].(string)
+	item, page = readPage(req)
+	assert.Equal(t, "error-2", item["request_id"])
+	assert.Equal(t, "3", page["total"])
+	req.Cursor = ""
+	req.IncludeTotal = false
+	req.IncludeOutcome = false
+	req.Dataset = "consumption"
+	req.Range.End = 205
+	req.Filters = model.StatsFilters{}
+	item, page = readPage(req)
+	assert.Equal(t, "late", item["request_id"])
+	assert.Equal(t, "30", item["quota"])
+	assert.NotContains(t, page, "total")
+	assert.Equal(t, false, page["has_more"], "the new upper bound is exclusive")
 }
 
 func verifyLogStatsUserScope(t *testing.T) {
@@ -198,6 +330,10 @@ type unavailableQueryPool struct {
 }
 
 func (p unavailableQueryPool) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
+	return nil, p.cause
+}
+
+func (p unavailableQueryPool) BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error) {
 	return nil, p.cause
 }
 

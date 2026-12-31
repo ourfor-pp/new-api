@@ -39,7 +39,11 @@ func TestManagerIntegrationDatabaseMatrix(t *testing.T) {
 					}
 					driver = postgres.Open(os.Getenv("TEST_POSTGRES_DSN"))
 				}
-				db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("manager_%s_%d_", label, time.Now().UnixNano())}})
+				naming := schema.NamingStrategy{}
+				if dialect != common.DatabaseTypeSQLite {
+					naming.TablePrefix = fmt.Sprintf("manager_%s_%d_", label, time.Now().UnixNano())
+				}
+				db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: naming})
 				require.NoError(t, err)
 				connection, err := db.DB()
 				require.NoError(t, err)
@@ -254,6 +258,241 @@ func TestManagerIntegrationDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			_, err = ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, now.Add(-24*time.Hour).Unix(), now.Unix()+120, 86400, now)
 			assert.ErrorIs(t, err, ErrTokenUsageInvalid)
+
+			t.Run("rollup_matches_raw", func(t *testing.T) {
+				// The two flow windows split a non-empty hour. The final 20
+				// seconds stay raw even after all preceding hours are published.
+				at := now.Add(20 * time.Second)
+				start, end, sevenStart := midnight-3600, at.Unix(), midnight-2
+				rawSummary, err := ReadManagerUsageSummary(ctx, 7, start, end, sevenStart, 3600, at)
+				require.NoError(t, err)
+				require.Len(t, rawSummary.Flow, 2)
+				require.Len(t, rawSummary.SevenDayFlow, 2)
+				assert.EqualValues(t, 1248, rawSummary.Flow[0].Quota)
+				assert.EqualValues(t, 7, rawSummary.Flow[0].Requests)
+				assert.EqualValues(t, 1148, rawSummary.SevenDayFlow[0].Quota)
+				rawDaily, err := ReadTokenUsageDaily(ctx, 7, historical.Id, 7, at)
+				require.NoError(t, err)
+				assert.EqualValues(t, 1248, rawDaily.TotalQuota)
+				rawHistory, err := ReadTokenUsageHistory(ctx, 7, historical.Id, 1, 10, "", at)
+				require.NoError(t, err)
+				assert.EqualValues(t, 7, rawHistory.Total)
+				rawAll, err := ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, start, end, 86400, at)
+				require.NoError(t, err)
+				rawOwner, err := ReadManagerCostBreakdown(ctx, 7, common.RoleCommonUser, sevenStart, end, 3600, at)
+				require.NoError(t, err)
+
+				t.Setenv("STATS_ROLLUP_ENABLED", "true")
+				t.Setenv("STATS_ROLLUP_EPOCH", "manager")
+				oldMaster, oldRollup := common.IsMasterNode, activeStatsRollup.Load()
+				common.IsMasterNode = true
+				t.Cleanup(func() {
+					activeStatsRollup.Store(oldRollup)
+					common.IsMasterNode = oldMaster
+					require.NoError(t, logs.Migrator().DropTable(&statsUsageHour{}, &statsBucketState{}, &statsRollupControl{}))
+				})
+				require.NoError(t, InitStatsRollup())
+				require.True(t, StatsRollupEnabled())
+				require.True(t, managerLabelsCompatible(logs))
+				beforeBackfill, err := ReadTokenUsageDaily(ctx, 7, historical.Id, 7, at)
+				require.NoError(t, err)
+				assert.Equal(t, rawDaily, beforeBackfill)
+				for hour := start; hour < now.Unix(); hour += 3600 {
+					require.NoError(t, RebuildStatsHour(ctx, hour))
+				}
+				// Legacy log filters use an inclusive upper second. A full
+				// published hour contains four charges, including a supplemental
+				// charge at the same timestamp as another charge.
+				filter := LogFilter{Type: LogTypeConsume, StartTimestamp: start, EndTimestamp: midnight - 1}
+				require.NoError(t, statsReadTx(ctx, func(tx *gorm.DB) error {
+					total, used, err := statsLogCount(tx, 7, filter)
+					assert.True(t, used)
+					assert.EqualValues(t, 4, total)
+					return err
+				}))
+				if dialect == common.DatabaseTypeSQLite {
+					page, total, err := GetUserLogsContext(ctx, 7, filter, 1, 2)
+					require.NoError(t, err)
+					require.Len(t, page, 2)
+					assert.EqualValues(t, 4, total)
+					assert.Equal(t, []int{2, 3}, []int{page[0].Id, page[1].Id})
+					assert.Equal(t, []int{100, 40}, []int{page[0].Quota, page[1].Quota})
+					// Historical consumption and current minute rates have
+					// independent windows. Only the consumption query is rolled up.
+					require.NoError(t, createLog(&Log{UserId: 7, Type: LogTypeConsume, CreatedAt: time.Now().Unix(), Quota: 9999, PromptTokens: 3, CompletionTokens: 4}))
+					self, err := SumUserUsedQuota(ctx, 7, start, now.Unix()-1, "", "", 0, "")
+					require.NoError(t, err)
+					assert.Equal(t, Stat{Quota: 600, Rpm: 1, Tpm: 7}, self)
+					site, err := SumUsedQuota(ctx, LogTypeRefund, start, now.Unix()-1, "", "", "", 0, "")
+					require.NoError(t, err)
+					assert.Equal(t, Stat{Quota: 1649, Rpm: 1, Tpm: 7}, site)
+					filtered, err := SumUserUsedQuota(ctx, 7, start, now.Unix()-1, "vid%", "", 0, "")
+					require.NoError(t, err)
+					assert.Equal(t, Stat{Quota: 380}, filtered)
+				}
+				summary, err := ReadManagerUsageSummary(ctx, 7, start, end, sevenStart, 3600, at)
+				require.NoError(t, err)
+				assert.Equal(t, rawSummary, summary)
+				daily, err := ReadTokenUsageDaily(ctx, 7, historical.Id, 7, at)
+				require.NoError(t, err)
+				assert.Equal(t, rawDaily, daily)
+				history, err := ReadTokenUsageHistory(ctx, 7, historical.Id, 1, 10, "", at)
+				require.NoError(t, err)
+				assert.Equal(t, rawHistory, history)
+				replayed, err := ReadTokenUsageHistory(ctx, 7, historical.Id, 1, 10, history.Snapshot, at)
+				require.NoError(t, err)
+				assert.Equal(t, rawHistory, replayed)
+				all, err := ReadManagerCostBreakdown(ctx, 7, common.RoleAdminUser, start, end, 86400, at)
+				require.NoError(t, err)
+				assert.Equal(t, rawAll, all)
+				own, err := ReadManagerCostBreakdown(ctx, 7, common.RoleCommonUser, sevenStart, end, 3600, at)
+				require.NoError(t, err)
+				assert.Equal(t, rawOwner, own)
+				empty, err := ReadManagerUsageSummary(ctx, 7, end, end, sevenStart, 86400, at)
+				require.NoError(t, err)
+				assert.Empty(t, empty.Trend)
+				assert.Empty(t, empty.Flow)
+				assert.Equal(t, rawSummary.SevenDayFlow, empty.SevenDayFlow)
+				assert.Equal(t, rawSummary.Recent, empty.Recent)
+				require.Len(t, empty.Recent, 10)
+				// A late correction must invalidate the published hour before
+				// another reader can combine it with these partial intervals.
+				require.NoError(t, createLog(&Log{UserId: 7, TokenId: historical.Id, Type: LogTypeConsume, CreatedAt: midnight - 1, Quota: -3}))
+				updated, err := ReadTokenUsageDaily(ctx, 7, historical.Id, 7, at)
+				require.NoError(t, err)
+				assert.EqualValues(t, 1245, updated.TotalQuota)
+				assert.EqualValues(t, 3, updated.Days[5].Requests)
+				require.NoError(t, RebuildStatsHour(ctx, midnight-3600))
+				frozen, err := ReadTokenUsageHistory(ctx, 7, historical.Id, 1, 10, history.Snapshot, at)
+				require.NoError(t, err)
+				assert.Equal(t, rawHistory, frozen)
+				current, err := ReadTokenUsageHistory(ctx, 7, historical.Id, 1, 10, "", at)
+				require.NoError(t, err)
+				assert.EqualValues(t, 8, current.Total)
+				require.Len(t, current.Items, 8)
+
+				// Unrelated old rows must not defeat indexed counting for a
+				// recent account, or for a recent token on an older account.
+				longAgo := end - 367*86400
+				require.NoError(t, createLog(&Log{UserId: 8, TokenId: foreign.Id, Type: LogTypeConsume, CreatedAt: longAgo}))
+				require.NoError(t, createLog(&Log{UserId: 7, TokenId: historical.Id, Type: LogTypeTopup, CreatedAt: longAgo}))
+				table := logs.NamingStrategy.TableName("Log")
+				require.NoError(t, logs.Table(table).Create(map[string]any{
+					"user_id": 7, "token_id": historical.Id, "type": LogTypeConsume, "created_at": nil,
+				}).Error)
+				total, used, err := statsLogCount(logs, 7, LogFilter{Type: LogTypeConsume, EndTimestamp: midnight - 1})
+				require.NoError(t, err)
+				assert.True(t, used)
+				assert.EqualValues(t, 5, total)
+				require.NoError(t, createLog(&Log{UserId: 7, TokenId: receipt.TokenID, Type: LogTypeConsume, CreatedAt: longAgo}))
+				total, used, err = statsConsumptionCount(logs, 7, historical.Id, 0, end)
+				require.NoError(t, err)
+				assert.True(t, used)
+				assert.EqualValues(t, 8, total)
+				for i, ts := range []int64{0, -1} {
+					require.NoError(t, logs.Table(table).Create(map[string]any{
+						"user_id": 7, "token_id": historical.Id, "type": LogTypeConsume, "created_at": ts,
+					}).Error)
+					history, err := ReadTokenUsageHistory(ctx, 7, historical.Id, 1, 10, "", at)
+					require.NoError(t, err)
+					assert.EqualValues(t, 9+i, history.Total)
+					require.Len(t, history.Items, 9+i)
+					assert.Equal(t, ts, history.Items[8+i].CreatedAt)
+				}
+				t.Run("nullable_keys", func(t *testing.T) {
+					hour := start - 7200
+					// The historical SQL groups NULL separately from 0 or "".
+					// Include non-null matching keys on both sides of the
+					// published-hour boundary to catch a changed group split.
+					require.NoError(t, logs.Table(table).Create(map[string]any{
+						"user_id": 28, "token_id": nil, "token_name": nil,
+						"model_name": nil, "channel_id": nil, "type": LogTypeConsume,
+						"created_at": hour, "quota": 5,
+					}).Error)
+					require.NoError(t, createLog(&Log{UserId: 28, Type: LogTypeConsume, CreatedAt: hour + 1, Quota: 3}))
+					require.NoError(t, createLog(&Log{UserId: 28, Type: LogTypeConsume, CreatedAt: hour + 3601, Quota: 2}))
+					until := hour + 3602
+					before, err := ReadManagerUsageSummary(ctx, 28, hour, until, hour, 86400, now)
+					require.NoError(t, err)
+					require.Len(t, before.Trend, 2)
+					require.Len(t, before.Flow, 2)
+					cost, err := ReadManagerCostBreakdown(ctx, 28, common.RoleCommonUser, hour, until, 86400, now)
+					require.NoError(t, err)
+					require.Len(t, cost.Items, 2)
+					require.NoError(t, RebuildStatsHour(ctx, hour))
+					after, err := ReadManagerUsageSummary(ctx, 28, hour, until, hour, 86400, now)
+					require.NoError(t, err)
+					assert.Equal(t, before, after)
+					afterCost, err := ReadManagerCostBreakdown(ctx, 28, common.RoleCommonUser, hour, until, 86400, now)
+					require.NoError(t, err)
+					assert.Equal(t, cost, afterCost)
+					total, used, err := statsConsumptionCount(logs, 28, 0, hour, until)
+					require.NoError(t, err)
+					assert.True(t, used)
+					assert.EqualValues(t, 3, total)
+				})
+				t.Run("partial_projection", func(t *testing.T) {
+					// Only the trend needs the model label from published hours.
+					require.NoError(t, logs.Migrator().RenameColumn(&statsUsageHour{}, "model_name", "missing_model_name"))
+					partial, err := ReadManagerUsageSummary(ctx, 7, start, end, sevenStart, 3600, at)
+					require.NoError(t, err)
+					assert.NotEmpty(t, partial.Sources["trend"])
+					assert.Empty(t, partial.Trend)
+					assert.Empty(t, partial.Sources["flow"])
+					assert.Empty(t, partial.Sources["seven_day_flow"])
+					assert.Empty(t, partial.Sources["recent"])
+					require.NotEmpty(t, partial.Flow)
+					assert.EqualValues(t, 1245, partial.Flow[0].Quota)
+					require.NotEmpty(t, partial.SevenDayFlow)
+					assert.EqualValues(t, 1145, partial.SevenDayFlow[0].Quota)
+					assert.Len(t, partial.Recent, 10)
+				})
+			})
+			t.Run("partial_summary", func(t *testing.T) {
+				// Force real statement errors in trend and recent. PostgreSQL
+				// must still be able to execute the intervening flow queries.
+				require.NoError(t, logs.Create(&[]Log{
+					{UserId: 31, TokenId: 55, Type: LogTypeConsume, CreatedAt: midnight - 1, Quota: 7},
+					{UserId: 31, TokenId: 55, Type: LogTypeConsume, CreatedAt: midnight + 1, Quota: 3},
+				}).Error)
+				require.NoError(t, logs.Migrator().RenameColumn(&Log{}, "model_name", "missing_model_name"))
+				t.Cleanup(func() {
+					require.NoError(t, logs.Migrator().RenameColumn(&Log{}, "missing_model_name", "model_name"))
+				})
+				summary, err := ReadManagerUsageSummary(ctx, 31, midnight, now.Unix(), midnight-3600, 3600, now)
+				require.NoError(t, err)
+				assert.NotEmpty(t, summary.Sources["trend"])
+				assert.NotEmpty(t, summary.Sources["recent"])
+				assert.Equal(t, []ManagerUsageBucket{}, summary.Trend)
+				assert.Equal(t, []ManagerRecentUsage{}, summary.Recent)
+				assert.Empty(t, summary.Sources["flow"])
+				assert.Empty(t, summary.Sources["seven_day_flow"])
+				require.NotEmpty(t, summary.Flow)
+				require.NotEmpty(t, summary.SevenDayFlow)
+				assert.EqualValues(t, 3, summary.Flow[0].Quota)
+				assert.EqualValues(t, 10, summary.SevenDayFlow[0].Quota)
+			})
+			t.Run("cancel_after_trend", func(t *testing.T) {
+				limited, cancel := context.WithCancel(ctx)
+				defer cancel()
+				var calls int
+				require.NoError(t, logs.Callback().Row().Before("gorm:row").Register("test:cancel-summary", func(*gorm.DB) {
+					calls++
+					if calls == 2 {
+						cancel()
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, logs.Callback().Row().Remove("test:cancel-summary")) })
+				summary, err := ReadManagerUsageSummary(limited, 7, midnight, now.Unix(), midnight-3600, 3600, now)
+				require.NoError(t, err)
+				assert.Empty(t, summary.Sources["trend"])
+				assert.NotEmpty(t, summary.Trend)
+				assert.NotEmpty(t, summary.Sources["flow"])
+				assert.NotEmpty(t, summary.Sources["seven_day_flow"])
+				assert.NotEmpty(t, summary.Sources["recent"])
+				_, err = ReadManagerUsageSummary(limited, 7, midnight, now.Unix(), midnight-3600, 3600, now)
+				assert.ErrorIs(t, err, context.Canceled)
+			})
 			resetBatchUpdateTestState(t)
 			useUserCacheMiniRedis(t)
 			common.RedisEnabled = true
@@ -277,6 +516,139 @@ func TestManagerIntegrationDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			assert.False(t, again)
 			assert.Equal(t, receipt.TokenID, tombstone.TokenID)
+		})
+	}
+}
+
+func TestManagerUsageLabelCollations(t *testing.T) {
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			logs := setupStatsRollupDB(t, dialect)
+			previous := common.LogConsumeEnabled
+			common.LogConsumeEnabled = true
+			t.Cleanup(func() { common.LogConsumeEnabled = previous })
+			table := logs.Statement.Quote(logs.NamingStrategy.TableName("Log"))
+			switch dialect {
+			case common.DatabaseTypeSQLite:
+				for _, name := range []string{"model_name", "token_name"} {
+					require.NoError(t, logs.Migrator().RenameColumn(&Log{}, name, "old_"+name))
+					require.NoError(t, logs.Exec("ALTER TABLE "+table+" ADD COLUMN "+name+" TEXT COLLATE NOCASE").Error)
+				}
+			case common.DatabaseTypeMySQL:
+				// Pick a different collation even on a binary-default test schema.
+				var collation string
+				require.NoError(t, logs.Raw("SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = DATABASE()").Scan(&collation).Error)
+				target := "utf8mb4_bin"
+				if collation == target {
+					target = "utf8mb4_unicode_ci"
+				}
+				require.NoError(t, logs.Exec("ALTER TABLE "+table+" MODIFY model_name VARCHAR(191) CHARACTER SET utf8mb4 COLLATE "+target).Error)
+			case common.DatabaseTypePostgreSQL:
+				require.NoError(t, logs.Exec("ALTER TABLE "+table+` ALTER COLUMN token_name TYPE text COLLATE "C"`).Error)
+			}
+			const start = int64(1740002400)
+			end := start + 3600
+			now := time.Unix(end, 0)
+			require.NoError(t, logs.Create(&[]Log{
+				{UserId: 7, TokenId: 4, Type: LogTypeConsume, CreatedAt: start, ModelName: "Example", TokenName: "Z", Quota: 1},
+				{UserId: 7, TokenId: 4, Type: LogTypeConsume, CreatedAt: start + 1, ModelName: "example", TokenName: "a", Quota: 2},
+			}).Error)
+			raw, err := ReadManagerUsageSummary(t.Context(), 7, start, end, start, 3600, now)
+			require.NoError(t, err)
+			require.NotEmpty(t, raw.Trend)
+			require.NotEmpty(t, raw.Flow)
+			if dialect == common.DatabaseTypeSQLite {
+				require.Len(t, raw.Trend, 1)
+				assert.EqualValues(t, 3, raw.Trend[0].Quota)
+				assert.Equal(t, "Z", raw.Flow[0].TokenName)
+			}
+			require.NoError(t, InitStatsRollup())
+			require.False(t, managerLabelsCompatible(logs))
+			// The v1 model filter is exact even if the original column is NOCASE.
+			access := StatsAccess{Owner: 7, Actor: 7, MaxRange: 86400}
+			filters := StatsFilters{Models: []string{"Example"}}
+			checkExact := func(until int64, expected string, rawTail bool) {
+				t.Helper()
+				window := StatsRange{Start: start, End: until}
+				out, err := QueryStats(t.Context(), access, StatsRequest{Scope: "self", Range: window, Queries: []StatsQuery{
+					{ID: "amount", Dataset: "consumption", Filters: filters, Metrics: []string{"quota"}},
+					{ID: "last", Dataset: "consumption", Filters: filters, Mode: "last", Entity: "token", IncludeLastEvent: true},
+				}})
+				require.NoError(t, err)
+				results := out["results"].(map[string]any)
+				amount := results["amount"].(map[string]any)
+				assert.Equal(t, rawTail, amount["coverage"].(StatsCoverage).RawTailIncluded)
+				assert.Equal(t, []map[string]any{{"quota": expected}}, amount["rows"])
+				last := results["last"].(map[string]any)["items"].([]map[string]any)
+				require.Len(t, last, 1)
+				assert.Equal(t, "Example", last[0]["last_event"].(map[string]any)["model"])
+			}
+			checkExact(end, "1", true)
+			require.NoError(t, RebuildStatsHour(t.Context(), start))
+			checkExact(end, "1", false)
+			events, err := StatsEvents(t.Context(), access, StatsEventRequest{
+				Scope: "self", Dataset: "consumption", Range: StatsRange{Start: start, End: end}, Filters: filters,
+			})
+			require.NoError(t, err)
+			items := events.(map[string]any)["items"].([]map[string]any)
+			require.Len(t, items, 1)
+			assert.Equal(t, "Example", items[0]["model"])
+			require.NoError(t, createLog(&Log{UserId: 7, TokenId: 4, Type: LogTypeConsume, CreatedAt: end, ModelName: "Example", Quota: 5}))
+			require.NoError(t, createLog(&Log{UserId: 7, TokenId: 4, Type: LogTypeConsume, CreatedAt: end + 1, ModelName: "example", Quota: 6}))
+			checkExact(end+2, "6", true)
+			after, err := ReadManagerUsageSummary(t.Context(), 7, start, end, start, 3600, now)
+			require.NoError(t, err)
+			assert.Equal(t, raw, after)
+			total, used, err := statsConsumptionCount(logs, 7, 4, start, end)
+			require.NoError(t, err)
+			assert.True(t, used)
+			assert.EqualValues(t, 2, total)
+		})
+	}
+}
+
+func TestManagerUsagePublicationFailure(t *testing.T) {
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			logs := setupStatsRollupDB(t, dialect)
+			previous := common.LogConsumeEnabled
+			common.LogConsumeEnabled = true
+			t.Cleanup(func() { common.LogConsumeEnabled = previous })
+			ctx := t.Context()
+			now := time.Now()
+			hour := now.Unix()/3600*3600 - 3600
+			end := now.Unix() + 3600
+			require.NoError(t, logs.Create(&[]Log{
+				{UserId: 7, Type: LogTypeConsume, CreatedAt: hour, Quota: 5},
+				{UserId: 7, Type: LogTypeConsume, CreatedAt: end, Quota: 9},
+				{UserId: 7, Type: LogTypeConsume, CreatedAt: end + 1, Quota: 11},
+			}).Error)
+			expected, err := ReadManagerUsageSummary(ctx, 7, hour, hour+3600, hour, 3600, now)
+			require.NoError(t, err)
+			require.NoError(t, InitStatsRollup())
+			require.NoError(t, RebuildStatsHour(ctx, hour))
+			// Console defaults include a future tail and an inclusive end.
+			filter := LogFilter{Type: LogTypeConsume, StartTimestamp: hour, EndTimestamp: end}
+			count, used, err := statsLogCount(logs, 7, filter)
+			require.NoError(t, err)
+			assert.True(t, used)
+			assert.EqualValues(t, 2, count)
+			require.NoError(t, logs.Migrator().DropTable(&statsUsageHour{}))
+			actual, err := ReadManagerUsageSummary(ctx, 7, hour, hour+3600, hour, 3600, now)
+			require.NoError(t, err)
+			assert.Equal(t, expected, actual)
+			require.NoError(t, statsReadTx(ctx, func(tx *gorm.DB) error {
+				_, used, err := statsLogCount(tx, 7, filter)
+				assert.False(t, used)
+				if err != nil {
+					return err
+				}
+				return tx.Model(&Log{}).Count(&count).Error
+			}))
+			assert.EqualValues(t, 3, count)
+			require.NoError(t, logs.Migrator().DropTable(&Log{}))
+			_, err = ReadManagerUsageSummary(ctx, 7, hour, hour+3600, hour, 3600, now)
+			require.Error(t, err)
 		})
 	}
 }

@@ -80,6 +80,8 @@ func main() {
 			common.FatalLog(common.LogText("failed to close database: %s", err.Error()))
 		}
 	}()
+	stopQuality := model.StartStatsQuality()
+	defer stopQuality()
 
 	if common.RedisEnabled {
 		// for compatibility with old versions

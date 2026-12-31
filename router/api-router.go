@@ -340,6 +340,12 @@ func SetApiRouter(router *gin.Engine) {
 		}
 		handlePermissionRoute(apiRouter.Group("", middleware.DisableCache(), middleware.AdminAuth()), http.MethodGet, "/audit", authz.AuditRead, controller.GetAuditLogs)
 		apiRouter.GET("/audit/self", middleware.DisableCache(), middleware.UserAuth(), controller.GetAuditLogs)
+		statsRoute := apiRouter.Group("/stats/v1", middleware.DisableCache(), middleware.UserAuth(), middleware.SearchRateLimit())
+		statsRoute.GET("/capabilities", controller.GetStatsCapabilities)
+		statsRoute.POST("/query", controller.QueryStats)
+		statsRoute.POST("/activity", controller.QueryStatsActivity)
+		statsRoute.POST("/events", controller.QueryStatsEvents)
+
 		logRoute := apiRouter.Group("/log")
 		logRoute.GET("/", middleware.AdminAuth(), controller.GetAllLogs)
 		logRoute.GET("/stat", middleware.AdminAuth(), controller.GetLogsStat)

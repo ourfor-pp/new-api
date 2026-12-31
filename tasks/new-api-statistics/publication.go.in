@@ -1,0 +1,92 @@
+// Compare publication checks against the same SQLite snapshot and bucket keys.
+// Populate the temporary states table even for a pre-projected_rows fixture.
+package main
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "github.com/glebarez/go-sqlite"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	data, err := os.ReadFile("synthetic.end")
+	must(err)
+	end, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	must(err)
+	end -= end % 3600
+	db, err := sql.Open("sqlite", "file:synthetic.db?mode=ro")
+	must(err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec("PRAGMA temp_store=MEMORY")
+	must(err)
+	tx, err := db.Begin()
+	must(err)
+	defer tx.Rollback()
+	var version string
+	must(tx.QueryRow("SELECT sqlite_version()").Scan(&version))
+	fmt.Println("SQLite", version)
+	_, err = tx.Exec("CREATE TEMP TABLE states(bucket_start INTEGER PRIMARY KEY, epoch TEXT NOT NULL, source_count INTEGER, projected_rows INTEGER)")
+	must(err)
+	_, err = tx.Exec(`INSERT INTO states SELECT s.bucket_start,s.epoch,s.source_count,
+        (SELECT COUNT(*) FROM stats_usage_hours h WHERE h.bucket_start=s.bucket_start)
+        FROM stats_bucket_states s`)
+	must(err)
+	const prefix = "SELECT s.bucket_start FROM states s WHERE s.epoch=? AND "
+	const suffix = ` AND EXISTS(SELECT 1 FROM stats_rollup_controls WHERE id=1 AND unsafe=0)
+        AND s.bucket_start>=? AND s.bucket_start<? ORDER BY s.bucket_start`
+	checks := []struct{ name, test string }{
+		{"exists", "((s.source_count>0)=EXISTS(SELECT 1 FROM stats_usage_hours h WHERE h.bucket_start=s.bucket_start))"},
+		{"count", "(s.projected_rows=(SELECT COUNT(*) FROM stats_usage_hours h WHERE h.bucket_start=s.bucket_start))"},
+		{"sum", "(s.source_count=(SELECT COALESCE(SUM(h.event_count),0) FROM stats_usage_hours h WHERE h.bucket_start=s.bucket_start))"},
+	}
+	for _, days := range []int64{30, 64} {
+		start := end - days*86400
+		var facts, raw int64
+		must(tx.QueryRow("SELECT SUM(projected_rows),SUM(source_count) FROM states WHERE bucket_start>=? AND bucket_start<?", start, end).Scan(&facts, &raw))
+		fmt.Println("days", days, "hours", days*24, "facts", facts, "raw", raw)
+		samples := make([][]time.Duration, len(checks))
+		for round := range 31 {
+			for j := range checks {
+				i := (round + j) % len(checks)
+				sqlText := prefix + checks[i].test + suffix
+				then := time.Now()
+				rows, err := tx.Query(sqlText, "1", start, end)
+				must(err)
+				expected := start
+				for rows.Next() {
+					var at int64
+					must(rows.Scan(&at))
+					if at != expected {
+						panic("gap in published buckets")
+					}
+					expected += 3600
+				}
+				must(rows.Err())
+				must(rows.Close())
+				if expected != end {
+					panic("incomplete published interval")
+				}
+				if round > 0 {
+					samples[i] = append(samples[i], time.Since(then))
+				}
+			}
+		}
+		for i, values := range samples {
+			slices.Sort(values)
+			fmt.Printf("%s p50,p95 ms %.3f %.3f\n", checks[i].name, float64(values[14])/1e6, float64(values[28])/1e6)
+		}
+	}
+}

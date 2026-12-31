@@ -1125,6 +1125,13 @@ func TestResponsesWebSocketLocalErrorsKeepStreamIdentity(t *testing.T) {
 	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {
 		t.Error("local rejection reached upstream")
 	})
+	var stopQuality func()
+	if common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+		t.Setenv("STATS_QUALITY_ENABLED", "true")
+		require.NoError(t, model.MigrateStatsQuality(model.LOG_DB))
+		stopQuality = model.StartStatsQuality()
+		t.Cleanup(stopQuality)
+	}
 	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"invalid","stream_id":"planner","model":"ws-billing","max_output_tokens":18446744073709551615}`)))
 	invalid := readResponsesWSTestEvent(t, fixture.client)
 	assert.Equal(t, float64(http.StatusBadRequest), invalid["status"])
@@ -1139,6 +1146,18 @@ func TestResponsesWebSocketLocalErrorsKeepStreamIdentity(t *testing.T) {
 	assert.Equal(t, "revoked", revoked["event_id"])
 	fixture.closeAndWait(t)
 	assertResponsesWSAccounting(t, fixture, nil)
+	if stopQuality != nil {
+		stopQuality()
+		var events []model.StatsQualityEvent
+		require.NoError(t, model.LOG_DB.Find(&events).Error)
+		require.Len(t, events, 1, "only the authenticated create reached the relay")
+		assert.Equal(t, "responses-ws-billing-ws-0", events[0].RequestID)
+		assert.Equal(t, "ws-billing", events[0].ModelName)
+		assert.True(t, events[0].IsStream)
+		assert.Equal(t, "rejected", events[0].Outcome)
+		assert.Zero(t, events[0].Attempt)
+		assert.Zero(t, events[0].ChannelID)
+	}
 }
 
 func TestResponsesWebSocketAmbiguousControlErrorClosesAndSettlesOnce(t *testing.T) {
@@ -1382,6 +1401,11 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
 						`{"type":"response.created","response":{"id":"second","status":"in_progress"}}`,
 						`{"type":"response.completed","response":{"id":"second","status":"completed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`,
 					},
+					// The connection closes without a single frame for the third call.
+					{
+						`{"type":"response.completed","response":{"id":"second","status":"completed"}}`,
+						`{"type":"error","response_id":"second","status":500,"error":{"type":"server_error","message":"late failure"}}`,
+					},
 				} {
 					if _, _, err := ws.ReadMessage(); !assert.NoError(t, err) {
 						return
@@ -1392,7 +1416,6 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
 						}
 					}
 				}
-				_, _, _ = ws.ReadMessage()
 			})
 			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"first"}`)))
 			assert.Equal(t, "response.created", readResponsesWSTestEvent(t, fixture.client)["type"])
@@ -1401,8 +1424,18 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
 			created := readResponsesWSTestEvent(t, fixture.client)
 			require.Equal(t, "response.created", created["type"], "the late error must not reach the client or end the request: %v", created)
 			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
+			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"third"}`)))
+			_, _, err := fixture.client.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.CloseInternalServerErr), "unexpected close: %v", err)
 			fixture.closeAndWait(t)
-			assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
+			assertResponsesWSAccounting(t, fixture, []int{1000, 1000, 1000})
+			var interrupted model.Log
+			require.NoError(t, model.LOG_DB.Where("type = ? AND request_id = ?", model.LogTypeConsume, "responses-ws-billing-ws-2").First(&interrupted).Error)
+			var other struct {
+				FRT float64 `json:"frt"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(interrupted.Other, &other))
+			assert.Negative(t, other.FRT, "a late frame from a previous call must not register a first response")
 		})
 	}
 }

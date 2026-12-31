@@ -234,6 +234,19 @@ func InitDB() (err error) {
 }
 
 func InitLogDB() (err error) {
+	defer func() {
+		if err != nil || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			return
+		}
+		if common.IsMasterNode {
+			if qualityErr := MigrateStatsQuality(LOG_DB); qualityErr != nil {
+				common.SysError(common.LogText("stats quality migration failed: %v", qualityErr))
+			}
+		}
+		if statsErr := InitStatsRollup(); statsErr != nil {
+			common.SysError(common.LogText("stats initialization failed, serving raw logs only: %v", statsErr))
+		}
+	}()
 	if os.Getenv("LOG_SQL_DSN") == "" {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
