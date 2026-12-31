@@ -82,7 +82,8 @@ func setupStripeOrderDatabase(t *testing.T, connections int) *gorm.DB {
 	return db
 }
 
-func TestStripeLegacyCheckoutReconciliation(t *testing.T) {
+func setupStripeCheckoutTest(t *testing.T) (*gorm.DB, func(stripe.EventType, map[string]any, string) int) {
+	t.Helper()
 	confirmPaymentComplianceForTest(t)
 	apiKey, secret, price := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
 	units := common.QuotaPerUnit
@@ -94,6 +95,93 @@ func TestStripeLegacyCheckoutReconciliation(t *testing.T) {
 	common.QuotaPerUnit = 100
 	// A callback already holding the only connection must not borrow another.
 	db := setupStripeOrderDatabase(t, 1)
+	deliver := func(kind stripe.EventType, session map[string]any, signingSecret string) int {
+		payload, err := common.Marshal(gin.H{"type": kind, "id": "evt_local", "livemode": session["livemode"], "data": gin.H{"object": session}})
+		require.NoError(t, err)
+		signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: payload, Secret: signingSecret})
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", strings.NewReader(string(payload)))
+		ctx.Request.Header.Set("Stripe-Signature", signed.Header)
+		StripeWebhook(ctx)
+		return rec.Code
+	}
+	return db, deliver
+}
+
+func TestStripeCurrentCheckoutReconciliation(t *testing.T) {
+	db, deliver := setupStripeCheckoutTest(t)
+	t.Setenv("STRIPE_LEGACY_CHECKOUTS", "")
+	user := model.User{Id: 75, Username: "stripe-current", Quota: 100}
+	plan := model.SubscriptionPlan{Id: 7501, Title: "current", PriceAmount: 9, TotalAmount: 500}
+	const completed = stripe.EventTypeCheckoutSessionCompleted
+	const succeeded = stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded
+	const failed = stripe.EventTypeCheckoutSessionAsyncPaymentFailed
+	secret := setting.StripeWebhookSecret
+	checkout := map[string]any{
+		"id": "cs_test_wallet", "object": "checkout.session", "mode": "payment",
+		"payment_status": "paid", "status": "complete", "customer": "cus_local", "amount_total": 950, "currency": "usd",
+	}
+
+	// Roll back the top-up if the wallet cannot be credited, then retry after the user is restored.
+	wallet := stripeTradeNo("cs_test_wallet")
+	require.NoError(t, db.Create(&model.TopUp{UserId: user.Id, TradeNo: wallet, Amount: 10, Money: 12,
+		PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}).Error)
+	assert.Equal(t, http.StatusServiceUnavailable, deliver(completed, checkout, secret))
+	require.Equal(t, common.TopUpStatusPending, model.GetTopUpByTradeNo(wallet).Status)
+	require.NoError(t, db.Create(&user).Error)
+	require.Equal(t, http.StatusOK, deliver(completed, checkout, secret))
+	require.Equal(t, http.StatusOK, deliver(succeeded, checkout, secret))
+	checkout["payment_status"] = "unpaid"
+	require.Equal(t, http.StatusOK, deliver(failed, checkout, secret))
+	assert.Equal(t, common.TopUpStatusSuccess, model.GetTopUpByTradeNo(wallet).Status)
+
+	for _, id := range []string{"cs_test_declined", "cs_test_delayed"} {
+		require.NoError(t, db.Create(&model.SubscriptionOrder{UserId: user.Id, PlanId: plan.Id, TradeNo: stripeTradeNo(id), Money: plan.PriceAmount,
+			PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}).Error)
+	}
+	checkout["id"], checkout["mode"], checkout["amount_total"] = "cs_test_declined", "subscription", 900
+	declined := stripeTradeNo("cs_test_declined")
+	require.Equal(t, http.StatusOK, deliver(completed, checkout, secret))
+	require.Equal(t, common.TopUpStatusPending, model.GetSubscriptionOrderByTradeNo(declined).Status)
+	// A failed lookup must not be treated as an unrelated checkout.
+	failLookup := true
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("stripe_lookup_unavailable", func(tx *gorm.DB) {
+		if failLookup {
+			tx.AddError(gorm.ErrInvalidDB)
+			failLookup = false
+		}
+	}))
+	assert.Equal(t, http.StatusServiceUnavailable, deliver(failed, checkout, secret))
+	require.Equal(t, common.TopUpStatusPending, model.GetSubscriptionOrderByTradeNo(declined).Status)
+	require.Equal(t, http.StatusOK, deliver(failed, checkout, secret))
+	require.Equal(t, http.StatusOK, deliver(failed, checkout, secret))
+	order := model.GetSubscriptionOrderByTradeNo(declined)
+	require.NotNil(t, order)
+	assert.Equal(t, common.TopUpStatusFailed, order.Status)
+	assert.Positive(t, order.CompleteTime)
+
+	// A missing plan must not acknowledge a payment until it can be fulfilled.
+	checkout["id"], checkout["payment_status"] = "cs_test_delayed", "paid"
+	delayed := stripeTradeNo("cs_test_delayed")
+	assert.Equal(t, http.StatusServiceUnavailable, deliver(succeeded, checkout, secret))
+	require.Equal(t, common.TopUpStatusPending, model.GetSubscriptionOrderByTradeNo(delayed).Status)
+	require.NoError(t, db.Create(&plan).Error)
+	require.Equal(t, http.StatusOK, deliver(succeeded, checkout, secret))
+	require.Equal(t, http.StatusOK, deliver(completed, checkout, secret))
+	checkout["payment_status"] = "unpaid"
+	require.Equal(t, http.StatusOK, deliver(failed, checkout, secret))
+	assert.Equal(t, common.TopUpStatusSuccess, model.GetSubscriptionOrderByTradeNo(delayed).Status)
+	count, err := model.CountUserSubscriptionsByPlan(user.Id, plan.Id)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count)
+	balance, err := model.GetUserQuota(user.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 1300, balance)
+}
+
+func TestStripeLegacyCheckoutReconciliation(t *testing.T) {
+	db, deliver := setupStripeCheckoutTest(t)
 	user := model.User{Id: 74, Username: "stripe-local", Quota: 100}
 	require.NoError(t, db.Create(&user).Error)
 	plan := model.SubscriptionPlan{Id: 7401, Title: "local", PriceAmount: 9, TotalAmount: 500}
@@ -110,17 +198,6 @@ func TestStripeLegacyCheckoutReconciliation(t *testing.T) {
 	checkout := map[string]any{
 		"id": "cs_test_old", "object": "checkout.session", "mode": "payment", "client_reference_id": walletRef,
 		"payment_status": "paid", "status": "complete", "customer": "cus_local", "amount_total": 950, "currency": "usd",
-	}
-	deliver := func(kind stripe.EventType, session map[string]any, signingSecret string) int {
-		payload, err := common.Marshal(gin.H{"type": kind, "id": "evt_local", "livemode": session["livemode"], "data": gin.H{"object": session}})
-		require.NoError(t, err)
-		signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: payload, Secret: signingSecret})
-		rec := httptest.NewRecorder()
-		ctx, _ := gin.CreateTestContext(rec)
-		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", strings.NewReader(string(payload)))
-		ctx.Request.Header.Set("Stripe-Signature", signed.Header)
-		StripeWebhook(ctx)
-		return rec.Code
 	}
 	const completed = stripe.EventTypeCheckoutSessionCompleted
 	const succeeded = stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded
