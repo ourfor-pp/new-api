@@ -1,0 +1,120 @@
+// Run in a copy of Manager's server module, inside a loopback-only network.
+package main
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"manager/server/internal/newapi"
+)
+
+func main() {
+	var token string
+	var port int
+	var end int64
+	if _, err := fmt.Scan(&port, &token, &end); err != nil {
+		panic("invalid local benchmark input")
+	}
+	client := newapi.NewClient(fmt.Sprintf("http://127.0.0.1:%d", port), token, "101")
+	day := (end+28800)/86400*86400 - 28800
+	start := day - 29*86400
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
+	defer cancel()
+	summary, err := client.GetManagerUsageSummary(ctx, start, end, day-6*86400, 86400)
+	if err != nil || len(summary.Flow) != 16 || len(summary.SevenDayFlow) != 16 || len(summary.Recent) != 10 {
+		panic("usage-summary failed or incomplete")
+	}
+	for _, source := range summary.Sources {
+		if source != "" {
+			panic("incomplete usage-summary")
+		}
+	}
+	var owner, byToken int64
+	for _, row := range summary.Trend {
+		owner += row.Quota
+	}
+	for _, row := range summary.Flow {
+		byToken += row.Quota
+	}
+	if owner == 0 || owner != byToken {
+		panic("usage-summary does not reconcile")
+	}
+	cost, err := client.GetManagerCostBreakdown(ctx, start, end, 86400)
+	if err != nil || cost.Scope != "all" || len(cost.Channels) != 5 {
+		panic("cost-breakdown")
+	}
+	var all int64
+	for _, row := range cost.Items {
+		all += row.Quota
+	}
+	if all <= owner {
+		panic("missing second owner")
+	}
+	fmt.Println("Manager usage-summary and cost-breakdown passed", owner, all)
+	snapshots, missing, err := client.GetTokenSnapshots(ctx, []int64{1, 17, 1234})
+	if err != nil || len(snapshots) != 1 || snapshots[0].ID != 1 || len(missing) != 2 || !slices.Contains(missing, int64(17)) || !slices.Contains(missing, int64(1234)) {
+		panic("snapshot isolation")
+	}
+	overview, err := client.GetNativeTokenUsage(ctx, 1, "overview")
+	if err != nil || overview.TotalAvailable == nil || *overview.TotalAvailable != snapshots[0].RemainQuota {
+		panic("overview")
+	}
+	daily, err := client.GetNativeTokenUsage(ctx, 1, "daily")
+	if err != nil || len(daily.Days) != 30 || daily.Timezone != "Asia/Shanghai" || daily.TotalQuota == nil || *daily.TotalQuota != summary.Flow[0].Quota {
+		panic("daily")
+	}
+	logs, err := client.GetNativeTokenUsage(ctx, 1, "logs")
+	if err != nil || len(logs.Items) != 200 || logs.Items[0].ID != summary.Recent[0].ID {
+		panic("logs")
+	}
+	first, err := client.ListTokenUsageHistory(ctx, 1, 1, 20, "")
+	if err != nil || len(first.Items) != 20 || first.Items[0].ID != logs.Items[0].ID {
+		panic("history page 1")
+	}
+	second, err := client.ListTokenUsageHistory(ctx, 1, 2, 20, first.Snapshot)
+	if err != nil || len(second.Items) != 20 || second.Items[0].ID != logs.Items[20].ID || first.Total != second.Total || first.Snapshot != second.Snapshot {
+		panic("history snapshot")
+	}
+	fmt.Println("Manager token snapshots, overview, daily, logs and history passed")
+	begin := time.Now()
+	window, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	for page := 1; page <= 3; page++ {
+		rows, more, err := client.ListOwnerConsumption(window, end, page)
+		if err != nil || !more || len(rows) != 100 {
+			panic("owner consumption page failed or exceeded deadline")
+		}
+		for i, row := range rows {
+			if row.TokenID != 1 || row.CreatedAt >= end || row.Quota <= 0 {
+				panic("unexpected consumption")
+			}
+			if i < 10 && page == 1 && row.Quota != summary.Recent[i].Quota {
+				panic("recent mismatch")
+			}
+		}
+	}
+	fmt.Println("Manager 300 owner consumption rows passed", time.Since(begin))
+	quality, clipped, err := client.OwnerQualitySample(ctx, 5, start, end)
+	if err != nil || len(quality) != 100 || !clipped {
+		panic("quality sample truncation")
+	}
+	for _, row := range quality {
+		if row.Status != 503 || row.RequestID == "" {
+			panic("quality sample status")
+		}
+	}
+	if _, err := client.ListQuotaData(ctx, start, end-1); err != nil {
+		panic("quota data")
+	}
+	if _, err := client.ListFlowQuotaData(ctx, start, end-1); err != nil {
+		panic("flow data")
+	}
+	for _, model := range []string{"", "model-1"} {
+		if _, err := client.PerformanceMetrics(ctx, 24, model); err != nil {
+			panic("performance metrics")
+		}
+	}
+	fmt.Println("Manager quality sample, quota data, flow and performance calls passed")
+}

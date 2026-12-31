@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"math"
 	"strings"
 	"time"
 
@@ -99,6 +100,9 @@ func ensureLogRequestId(log *Log) {
 
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
+	if statsCaptureEnabled() && (log.Type == LogTypeConsume || log.Type == LogTypeError || log.Type == LogTypeRefund) {
+		return createStatsLog(log)
+	}
 	return LOG_DB.Create(log).Error
 }
 
@@ -143,12 +147,12 @@ func (log *Log) formatForViewer(visibility logOtherVisibility) {
 	log.Other = common.PublicErrorFieldsJSON(formatLogOtherJSON(log.Other, visibility))
 }
 
-func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
+func GetLogByTokenId(ctx context.Context, tokenId int) (logs []*Log, err error) {
 	order := "id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
+	err = LOG_DB.WithContext(ctx).Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
 	formatUserLogs(logs, 0)
 	return logs, err
 }
@@ -535,19 +539,11 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB)
-	if err != nil {
-		return nil, 0, err
-	}
-	err = tx.Model(&Log{}).Count(&total).Error
-	if err != nil {
-		return nil, 0, err
-	}
-	order := "logs.created_at desc, logs.id desc"
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		order = clickHouseLogOrder("logs.")
-	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	return GetAllLogsContext(context.Background(), filter, startIdx, num)
+}
+
+func GetAllLogsContext(ctx context.Context, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	logs, total, err = readLogPage(ctx, 0, filter, startIdx, num)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -582,7 +578,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 			}
 		} else {
 			// Bulk query channels from DB
-			if err = DB.Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
+			if err = DB.WithContext(ctx).Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
 				return logs, total, err
 			}
 		}
@@ -598,29 +594,99 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	return logs, total, err
 }
 
-const logSearchCountLimit = 10000
-
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
-	if err != nil {
-		return nil, 0, err
+	return GetUserLogsContext(context.Background(), userId, filter, startIdx, num)
+}
+
+func GetUserLogsContext(ctx context.Context, userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	if userId <= 0 {
+		return nil, 0, common.NewMessage("Invalid user ID")
 	}
-	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
+	logs, total, err = readLogPage(ctx, userId, filter, startIdx, num)
 	if err != nil {
-		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
-		return nil, 0, common.NewMessage("Failed to query logs")
-	}
-	order := "logs.id desc"
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		order = clickHouseLogOrder("logs.")
-	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
-	if err != nil {
+		if _, ok := err.(*common.Message); ok {
+			return nil, 0, err
+		}
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
 		common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
 		return nil, 0, common.NewMessage("Failed to query logs")
 	}
 
 	formatUserLogs(logs, startIdx)
+	return logs, total, err
+}
+
+// readLogPage keeps the legacy offset and exact total. Self pages are in ID
+// order even when the newest insert carries an older event timestamp.
+func readLogPage(ctx context.Context, owner int, filter LogFilter, offset, size int) ([]*Log, int64, error) {
+	if offset < 0 || size < 1 || size > 100 {
+		return nil, 0, common.NewMessage("Invalid parameters")
+	}
+	// Validate wildcard input before acquiring a database connection.
+	conditions, err := filter.apply(LOG_DB.Model(&Log{}))
+	if err != nil {
+		return nil, 0, err
+	}
+	logs := []*Log{}
+	var total int64
+	clickHouse := common.UsingLogDatabase(common.DatabaseTypeClickHouse)
+	read := func(tx *gorm.DB) error {
+		base := tx.Model(&Log{}).Where(conditions)
+		order := "logs.created_at desc, logs.id desc"
+		if owner > 0 {
+			base = base.Where("logs.user_id = ?", owner)
+			order = "logs.id desc"
+		}
+		usedRollup := false
+		if !clickHouse {
+			total, usedRollup, err = statsLogCount(tx, owner, filter)
+			if err != nil {
+				return err
+			}
+		}
+		base = base.Session(&gorm.Session{})
+		if !usedRollup {
+			if err := base.Count(&total).Error; err != nil {
+				return err
+			}
+		}
+		if total <= int64(offset) {
+			return nil
+		}
+		if clickHouse {
+			order = clickHouseLogOrder("logs.")
+		}
+		if !common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+			return base.Order(order).Limit(size).Offset(offset).Find(&logs).Error
+		}
+
+		// On SQLite the time-range index cannot satisfy ORDER BY id. For a
+		// recent self page try a bounded prefix in the original ID order.
+		// Only use it when it contains every row expected for this page.
+		plain := LogFilter{Type: LogTypeConsume, StartTimestamp: filter.StartTimestamp, EndTimestamp: filter.EndTimestamp}
+		if owner > 0 && filter == plain && offset < 1024 {
+			recent := tx.Model(&Log{}).Select("id, type, created_at").Where("user_id = ?", owner).
+				Order("id desc").Limit(2 * (offset + size))
+			page := tx.Table("(?) AS logs", recent).Where(conditions)
+			ids := page.Select("id").Order(order).Offset(offset).Limit(size)
+			if err := tx.Where("id IN (?)", ids).Order(order).Find(&logs).Error; err != nil {
+				return err
+			}
+			if int64(len(logs)) == min(int64(size), total-int64(offset)) {
+				return nil
+			}
+		}
+		// Delay reading content and other until after matching and sorting.
+		ids := base.Select("id").Order(order).Limit(size).Offset(offset)
+		return tx.Where("id IN (?)", ids).Order(order).Find(&logs).Error
+	}
+	if clickHouse {
+		err = read(LOG_DB.WithContext(ctx))
+	} else {
+		err = statsReadTx(ctx, read)
+	}
 	return logs, total, err
 }
 
@@ -700,42 +766,57 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	logs, err := applyExplicitLogTextFilter(LOG_DB, "logs.username", username)
-	if err != nil {
-		return stat, err
-	}
-	return sumUsedQuota(logs, startTimestamp, endTimestamp, modelName, tokenName, channel, group)
+func SumUsedQuota(ctx context.Context, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (Stat, error) {
+	return sumUsedQuota(ctx, 0, startTimestamp, endTimestamp, LogFilter{Username: username, ModelName: modelName, TokenName: tokenName, Channel: channel, Group: group})
 }
 
-func SumUserUsedQuota(userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (Stat, error) {
+func SumUserUsedQuota(ctx context.Context, userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (Stat, error) {
 	if userId <= 0 {
 		return Stat{}, common.NewMessage("Invalid user ID")
 	}
-	return sumUsedQuota(LOG_DB.Where("logs.user_id = ?", userId), startTimestamp, endTimestamp, modelName, tokenName, channel, group)
+	return sumUsedQuota(ctx, userId, startTimestamp, endTimestamp, LogFilter{ModelName: modelName, TokenName: tokenName, Channel: channel, Group: group})
 }
 
-func sumUsedQuota(logs *gorm.DB, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (stat Stat, err error) {
-	filter := LogFilter{Type: LogTypeConsume, ModelName: modelName, TokenName: tokenName, Channel: channel, Group: group}
-	logs, err = filter.apply(logs.Table("logs"))
+func sumUsedQuota(ctx context.Context, owner int, startTimestamp, endTimestamp int64, filter LogFilter) (stat Stat, err error) {
+	// These legacy endpoints always measure consumption, regardless of the
+	// log type selected for the adjacent detail list.
+	filter.Type = LogTypeConsume
+	logs, err := filter.apply(LOG_DB.WithContext(ctx).Table("logs"))
 	if err != nil {
 		return stat, err
 	}
+	if owner > 0 {
+		logs = logs.Where("logs.user_id = ?", owner)
+	}
 	// Quota uses the requested time range. Rates use the same logs over the last minute.
 	logs = logs.Session(&gorm.Session{})
-	quotaQuery := logs.Select("COALESCE(sum(quota), 0) quota")
-	if startTimestamp != 0 {
-		quotaQuery = quotaQuery.Where("created_at >= ?", startTimestamp)
+	now := time.Now()
+	const quotaSum = "COALESCE(sum(quota), 0) quota"
+	if StatsRollupEnabled() && filter == (LogFilter{Type: LogTypeConsume}) &&
+		startTimestamp > 0 && endTimestamp >= startTimestamp && endTimestamp < math.MaxInt64 {
+		err = statsReadTx(ctx, func(tx *gorm.DB) error {
+			rows, _, err := legacyConsumptionRows(tx, owner, 0, startTimestamp, endTimestamp+1, consumptionNumbers)
+			if err != nil {
+				return err
+			}
+			return rows.Select(quotaSum).Scan(&stat).Error
+		})
+	} else {
+		quotaQuery := logs.Select(quotaSum)
+		if startTimestamp != 0 {
+			quotaQuery = quotaQuery.Where("created_at >= ?", startTimestamp)
+		}
+		if endTimestamp != 0 {
+			quotaQuery = quotaQuery.Where("created_at <= ?", endTimestamp)
+		}
+		err = quotaQuery.Scan(&stat).Error
 	}
-	if endTimestamp != 0 {
-		quotaQuery = quotaQuery.Where("created_at <= ?", endTimestamp)
-	}
-	rpmTpmQuery := logs.Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm").
-		Where("created_at >= ?", time.Now().Add(-time.Minute).Unix())
-	if err := quotaQuery.Scan(&stat).Error; err != nil {
+	if err != nil {
 		common.SysError(common.LogText("failed to query log stat: %s", err.Error()))
 		return stat, common.NewMessage("Failed to query statistics")
 	}
+	rpmTpmQuery := logs.Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm").
+		Where("created_at >= ?", now.Add(-time.Minute).Unix())
 	var rateStat struct {
 		Rpm int
 		Tpm int
@@ -779,7 +860,16 @@ func CountOldLog(ctx context.Context, targetTimestamp int64) (int64, error) {
 	return total, nil
 }
 
+// ValidLogCleanupCutoff permits the exclusive upper bound for a direct batch
+// that includes the current second. Scheduled tasks only accept elapsed time.
+func ValidLogCleanupCutoff(cutoff int64) bool {
+	return cutoff > 0 && cutoff <= common.GetTimestamp()+1
+}
+
 func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (int64, error) {
+	if !ValidLogCleanupCutoff(targetTimestamp) {
+		return 0, ErrStatsInvalid
+	}
 	if limit <= 0 {
 		limit = 100
 	}
@@ -808,6 +898,9 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 		return total, nil
 	}
 
+	if statsCaptureEnabled() {
+		return deleteStatsLogs(ctx, targetTimestamp, limit)
+	}
 	result := LOG_DB.WithContext(ctx).Where("created_at < ?", targetTimestamp).Limit(limit).Delete(&Log{})
 	if nil != result.Error {
 		return 0, result.Error

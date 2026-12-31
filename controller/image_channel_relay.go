@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -9,7 +10,9 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -35,6 +38,26 @@ type imageChannelAttempt struct {
 func RelayImageChannels(c *gin.Context) {
 	modelName := c.GetString("original_model")
 	var attempt imageChannelAttempt
+	if model.StatsQualityEnabled() {
+		var qualityErr *types.NewAPIError
+		perfmetrics.BeginQuality(c)
+		defer perfmetrics.EndQuality(c, &attempt.info, &qualityErr)
+		defer func() {
+			// The report hook needs the client-facing error. Health classification
+			// also needs to distinguish an upstream rejection from a local failure.
+			switch {
+			case attempt.taskErr != nil:
+				qualityErr = taskSubmissionAPIError(attempt.taskErr)
+			case attempt.err != nil:
+				qualityErr = attempt.err
+			case attempt.info == nil && c.IsAborted():
+				// Endpoint validation writes its rejection directly before dispatch.
+				if status := c.Writer.Status(); status >= http.StatusBadRequest && status < http.StatusInternalServerError {
+					qualityErr = types.NewErrorWithStatusCode(errors.New(http.StatusText(status)), types.ErrorCodeInvalidRequest, status)
+				}
+			}
+		}()
+	}
 	_, ingressSteps, ingressRecord, ingressErr := requestplugin.SubmitIngress(c, types.RelayFormatOpenAIImage, modelName)
 	defer func() {
 		requestplugin.Report(c, types.RelayFormatOpenAIImage, attempt.info, ingressRecord, attempt.err)
@@ -58,6 +81,7 @@ func RelayImageChannels(c *gin.Context) {
 	originalHeaders := c.Request.Header.Clone()
 	originalLength := c.Request.ContentLength
 	for index := 0; retryParam.GetRetry() <= common.RetryTimes; index++ {
+		perfmetrics.BeginQualityAttempt(c)
 		// Native multipart conversion may replace the boundary in Content-Type.
 		// Every provider must decode the original body with its original headers.
 		c.Request.Header = originalHeaders.Clone()

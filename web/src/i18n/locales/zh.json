@@ -679,6 +679,7 @@
     "Applied changes": "已应用的变更",
     "Applied upstream model changes to {{count}} channels": "对 {{count}} 个渠道应用上游模型变更",
     "Applied upstream model changes to channel (ID: {{id}})": "对渠道（ID: {{id}}）应用上游模型变更",
+    "Applies only to supported streaming endpoints when the upstream ends the stream without sending any data events. Events containing only role or usage data still count.": "仅适用于支持此功能的流式接口。只有上游结束流时未发送任何数据事件，才会免扣费。仅包含角色或用量信息的事件也算数据事件。",
     "Applies to": "适用范围",
     "Applies to custom completion endpoints. JSON map of model → ratio.": "适用于自定义补全端点。模型 → 比例的 JSON 映射。",
     "Apply": "应用",

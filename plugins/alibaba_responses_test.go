@@ -613,6 +613,25 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 	audio := "https://cdn.example/audio.mp3"
 	clip := "https://cdn.example/clip.mp4"
 	for _, tc := range []struct {
+		protocol string
+		request  map[string]any
+	}{
+		{"openai_responses", map[string]any{"last_frame_url": last}},
+		{"openai_video", map[string]any{"metadata": map[string]any{"input": map[string]any{"last_frame_url": last}}}},
+	} {
+		t.Run("HappyWan last frame without prompt on "+tc.protocol, func(t *testing.T) {
+			value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{tc.protocol, "decodeRequest"}, map[string]any{
+				"model": "happywan", "body": map[string]any{"kind": "json", "value": tc.request},
+			})
+			require.NoError(t, err)
+			intent := alibabaObject(t, value)
+			assert.Equal(t, "image_to_video", intent["action"])
+			body, facts, _ := submitAlibabaRequest(t, plugin, "happywan", intent["requestBody"].(map[string]any))
+			assert.Equal(t, []any{map[string]any{"type": "last_frame", "url": last}}, body["input"].(map[string]any)["media"])
+			assert.Equal(t, map[string]any{"seconds": float64(5), "resolution": "1080P"}, facts)
+		})
+	}
+	for _, tc := range []struct {
 		name    string
 		model   string
 		request map[string]any
@@ -650,6 +669,7 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 		{"duplicate first frame", "wan2.7-i2v", []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "first_frame", "url": last}}},
 		{"continuation with driving audio", "wan2.7-i2v", []any{map[string]any{"type": "first_clip", "url": clip}, map[string]any{"type": "driving_audio", "url": audio}}},
 		{"mixed frames and references", "wan3.0-video", []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "reference_video", "url": clip}}},
+		{"Wan3 still requires a first frame", "wan3.0-video", []any{map[string]any{"type": "last_frame", "url": last}}},
 		{"unknown media type", "wan3.0-video", []any{map[string]any{"type": "first_clip", "url": clip}}},
 		{"HappyWan takes no file media", "happywan", []any{map[string]any{"type": "file", "url": first}}},
 		{"HappyWan reference image limit", "happywan", slices.Repeat([]any{map[string]any{"type": "reference_image", "url": first}}, 51)},

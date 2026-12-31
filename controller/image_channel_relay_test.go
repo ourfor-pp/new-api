@@ -41,16 +41,16 @@ func TestImageChannelsPreserveRoutingAndBilling(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	service.InitHttpClient()
 	for _, tc := range []struct {
-		name                                     string
-		firstPlugin, failFirst                   bool
-		pin, retries, wantStatus                 int
-		wantCalls                                []string
-		multipart, subscription, acceptedFailure bool
-		refundFailure, streamFailure             bool
-		legacy, origin                           bool
-		requestPlugins, channelIngress           bool
-		report, rejectIngress                    bool
-		lowToken                                 bool
+		name                                      string
+		firstPlugin, failFirst                    bool
+		pin, retries, wantStatus                  int
+		wantCalls                                 []string
+		multipart, subscription, acceptedFailure  bool
+		refundFailure, streamFailure              bool
+		legacy, origin                            bool
+		requestPlugins, channelIngress            bool
+		report, rejectIngress                     bool
+		lowToken, upstreamRejected, invalidStream bool
 	}{
 		{name: "native_priority", retries: 1, wantStatus: 200, wantCalls: []string{"native"}},
 		{name: "plugin_priority", firstPlugin: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin"}},
@@ -63,11 +63,13 @@ func TestImageChannelsPreserveRoutingAndBilling(t *testing.T) {
 		{name: "native_budget", failFirst: true, wantStatus: 503, wantCalls: []string{"native"}},
 		{name: "plugin_budget", firstPlugin: true, failFirst: true, wantStatus: 503, wantCalls: []string{"plugin"}},
 		{name: "plugin_token_rejection_no_native_fallback", firstPlugin: true, lowToken: true, retries: 1, wantStatus: http.StatusForbidden, wantCalls: []string{}},
+		{name: "plugin_invalid_stream", firstPlugin: true, invalidStream: true, retries: 1, wantStatus: http.StatusBadRequest, wantCalls: []string{}},
 		{name: "multipart_native_to_plugin", failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"native", "plugin"}, multipart: true},
 		{name: "multipart_plugin_to_native", firstPlugin: true, failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin", "native"}, multipart: true},
 		{name: "subscription_native_to_plugin", failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"native", "plugin"}, subscription: true},
 		{name: "subscription_plugin_to_native", firstPlugin: true, failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"plugin", "native"}, subscription: true},
 		{name: "accepted_task_failure", firstPlugin: true, retries: 1, wantStatus: 400, wantCalls: []string{"plugin"}, acceptedFailure: true},
+		{name: "upstream_rejects_parameters", firstPlugin: true, retries: 1, wantStatus: 400, wantCalls: []string{"plugin"}, upstreamRejected: true},
 		{name: "subscription_refund_failure", failFirst: true, retries: 1, wantStatus: 503, wantCalls: []string{"native"}, subscription: true, refundFailure: true},
 		{name: "accepted_stream_failure", firstPlugin: true, retries: 1, wantStatus: 502, wantCalls: []string{"plugin"}, streamFailure: true},
 		{name: "legacy_native_to_plugin", failFirst: true, retries: 1, wantStatus: 200, wantCalls: []string{"native", "plugin"}, legacy: true},
@@ -204,6 +206,11 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 					_, _ = io.WriteString(w, "data: {}\n\n")
 					return
 				}
+				if tc.upstreamRejected {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"message":"invalid parameter"}}`))
+					return
+				}
 				if tc.acceptedFailure {
 					_, _ = w.Write([]byte(`{"failed":true}`))
 					return
@@ -301,6 +308,9 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 				}
 			}, middleware.ImageChannelRouting(), middleware.Distribute(), RelayImageChannels)
 			requestBody := []byte(`{"model":"shared-image","prompt":"original prompt","size":"1024x1024","n":1}`)
+			if tc.invalidStream {
+				requestBody = []byte(`{"model":"shared-image","prompt":"original prompt","stream":"invalid"}`)
+			}
 			if tc.origin {
 				requestBody = []byte(`{"model":"shared-image","prompt":"original prompt","n":1,"origin_task_ids":["task_origin"]}`)
 			}
@@ -322,7 +332,42 @@ export function parseSubmitEvent(){throw new Error("invalid accepted stream");}`
 			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(requestBody))
 			req.Header.Set("Content-Type", contentType)
 			rec := httptest.NewRecorder()
+			var stopQuality func()
+			if dialect == common.DatabaseTypeSQLite && (tc.name == "native_to_plugin" || tc.name == "plugin_to_native" || tc.lowToken || tc.invalidStream || tc.acceptedFailure || tc.upstreamRejected) {
+				t.Setenv("STATS_QUALITY_ENABLED", "true")
+				require.NoError(t, model.MigrateStatsQuality(db))
+				stopQuality = model.StartStatsQuality()
+				t.Cleanup(stopQuality)
+			}
 			router.ServeHTTP(rec, req)
+			if stopQuality != nil {
+				stopQuality()
+				var observations []model.StatsQualityEvent
+				require.NoError(t, db.Where("request_id = ?", "image-test-correlation").Order("attempt").Find(&observations).Error)
+				require.Len(t, observations, len(tc.wantCalls)+1)
+				terminal := observations[0]
+				assert.Zero(t, terminal.Attempt)
+				assert.Equal(t, user.Id, terminal.UserID)
+				assert.Equal(t, token.Id, terminal.TokenID)
+				assert.Equal(t, max(len(tc.wantCalls)-1, 0), terminal.Retries)
+				assert.Equal(t, terminal.Retries, terminal.ChannelSwitches)
+				switch {
+				case tc.lowToken, tc.invalidStream:
+					assert.Equal(t, "rejected", terminal.Outcome)
+					assert.Zero(t, terminal.ChannelID)
+				case tc.upstreamRejected:
+					assert.Equal(t, "rejected", terminal.Outcome)
+					assert.Equal(t, "rejected", observations[1].Outcome)
+				case tc.acceptedFailure:
+					assert.Equal(t, "failure", terminal.Outcome)
+					assert.Equal(t, "failure", observations[1].Outcome)
+				default:
+					assert.Equal(t, "success", terminal.Outcome)
+					assert.Equal(t, "failure", observations[1].Outcome)
+					assert.Equal(t, "success", observations[2].Outcome)
+					assert.Equal(t, observations[2].ChannelID, terminal.ChannelID)
+				}
+			}
 			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			assert.Equal(t, tc.wantCalls, calls)
 			if tc.report {

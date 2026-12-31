@@ -4,10 +4,10 @@ export const meta = {
   name: "Vidu",
   icon: "Vidu.Color",
   description: {
-    en: "Shengshu Vidu video generation (text-to-video, image-to-video, first-and-last-frame, and reference-to-video)",
+    en: "Shengshu Vidu video generation from text, images, keyframes or references",
     zh: "生数 Vidu 视频生成（文生视频、图生视频、首尾帧、参考生视频）",
   },
-  version: "1.2.0",
+  version: "1.2.2",
   author: { name: "QuantumNous" },
   channelTypes: [52],
   models: [
@@ -423,11 +423,23 @@ export function buildQueryRequest(ctx) {
   };
 }
 
+// Polling and downloads must select the same file from the first creation.
+function videoURL(body) {
+  const creation = Array.isArray(body.creations) && body.creations[0];
+  if (!creation) return "";
+  for (const value of [creation.url, creation.watermarked_url]) {
+    if (typeof value !== "string") continue;
+    const url = value.trim();
+    if (/^https?:\/\/[^\s/?#]+(?:[/?#]\S*)?$/i.test(url)) return url;
+  }
+  return "";
+}
+
 export function parseTaskResult(ctx, body) {
   const statuses = { created: "SUBMITTED", queueing: "SUBMITTED", processing: "IN_PROGRESS", success: "SUCCESS", failed: "FAILURE" };
   const status = statuses[body.state];
   if (!status) return { status: "UNKNOWN", reason: "unknown task state: " + String(body.state || "") };
-  const url = body.creations && body.creations.length ? body.creations[0].watermarked_url || body.creations[0].url || "" : "";
+  const url = videoURL(body);
   const result = { status: status, reason: body.state === "failed" ? body.err_code || "" : "" };
   if (url) result.url = url;
   return result;
@@ -439,18 +451,13 @@ function artifactData(ctx) {
   return data;
 }
 
-function artifactVideoURL(ctx) {
-  const creations = artifactData(ctx).creations;
-  return Array.isArray(creations) && creations.length ? String(creations[0].watermarked_url || creations[0].url || "").trim() : "";
-}
-
 export function listArtifacts(task) {
-  return task.status === "SUCCESS" && artifactVideoURL(task) ? [{ key: "video", type: "video" }] : [];
+  return task.status === "SUCCESS" && videoURL(artifactData(task)) ? [{ key: "video", type: "video" }] : [];
 }
 
 export function buildContentRequest(ctx) {
   if (ctx.artifactKey !== "video") throw new Error("artifact_not_found");
-  const url = artifactVideoURL(ctx);
+  const url = videoURL(artifactData(ctx));
   if (!url) throw new Error("artifact_not_found");
   return { url: url, method: ctx.clientRequest.method, credentialless: true };
 }

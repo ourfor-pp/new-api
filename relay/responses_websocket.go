@@ -229,7 +229,14 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 	request.Header.Set("Content-Type", "application/json")
 	apiErr = s.runner(request, requestID, func(c *gin.Context) *types.NewAPIError {
 		if parseErr != nil {
-			return newResponsesWSInvalidRequestError(parseErr)
+			rejected := newResponsesWSInvalidRequestError(parseErr)
+			if appmodel.StatsQualityEnabled() {
+				// This create passed admission but never reaches runCall.
+				info := &relaycommon.RelayInfo{OriginModelName: create.Request.Model, IsStream: true}
+				perfmetrics.BeginQuality(c)
+				defer perfmetrics.EndQuality(c, &info, &rejected)
+			}
+			return rejected
 		}
 		c.Request.Body = io.NopCloser(bytes.NewReader(create.Body))
 		c.Request.ContentLength = int64(len(create.Body))
@@ -247,6 +254,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	modelName := create.Request.Model
 	started := time.Now()
 	var info *relaycommon.RelayInfo
+	var clientErr *types.NewAPIError
+	if appmodel.StatsQualityEnabled() {
+		perfmetrics.BeginQuality(c)
+		defer perfmetrics.EndQuality(c, &info, &clientErr)
+	}
 	billingPrepared := false
 	var ingressSteps []relaycommon.RequestPluginStep
 	var ingressRecord []relaycommon.RequestPluginRecord
@@ -259,7 +271,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			state.closeCode = websocket.CloseInternalServerErr
 		}
 		if info == nil && modelName != "" {
-			info = &relaycommon.RelayInfo{OriginModelName: modelName, UsingGroup: common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup), StartTime: started}
+			info = &relaycommon.RelayInfo{OriginModelName: modelName, UsingGroup: common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup), StartTime: started, IsStream: true}
 			info.SetRequestPluginIngress(ingressSteps, ingressRecord)
 		}
 		perfmetrics.RecordRelayResult(c.Request.Context(), info, apiErr)
@@ -270,7 +282,16 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			apiErr = RefundFailedRequestBilling(c, info, apiErr)
 		}
 		// The request plugins' report hooks get the response once it settled.
-		requestplugin.Report(c, types.RelayFormatOpenAIResponses, info, ingressRecord, cmp.Or(apiErr, stopErr))
+		clientErr = cmp.Or(apiErr, stopErr)
+		requestplugin.Report(c, types.RelayFormatOpenAIResponses, info, ingressRecord, clientErr)
+		if stopErr != nil {
+			// The reply plugin can reject even a completed upstream response.
+			perfmetrics.EndQualityAttempt(c, info, apiErr)
+		}
+		if info == nil && appmodel.StatsQualityEnabled() {
+			// A create without a model has no relay info for the health sampler.
+			info = &relaycommon.RelayInfo{IsStream: true}
+		}
 	}()
 	if modelName == "" {
 		return newResponsesWSInvalidRequestError(errors.New("model is required"))
@@ -317,6 +338,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			recordResponsesWSPluginError(c, info, apiErr)
 			return apiErr
 		}
+		perfmetrics.MarkQualityDispatch(c)
 		if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
 			state.closeCode = websocket.CloseInternalServerErr
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -324,6 +346,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	} else {
 		retry := &service.RetryParam{Ctx: c, TokenGroup: common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup), ModelName: modelName, RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0)}
 		for ; retry.GetRetry() <= common.RetryTimes; retry.IncreaseRetry() {
+			perfmetrics.BeginQualityAttempt(c)
 			var channel *appmodel.Channel
 			channel, apiErr = selectResponsesWSChannel(c, modelName, retry)
 			if apiErr != nil {
@@ -360,6 +383,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				apiErr = service.NormalizeViolationFeeError(types.NewError(dialErr, types.ErrorCodeDoRequestFailed))
 				service.ResetStatusCode(apiErr, c.GetString("status_code_mapping"))
 				info.LastError = apiErr
+				perfmetrics.EndQualityAttempt(c, info, apiErr)
 				decision := service.DecideRelayRetry(c, apiErr, common.RetryTimes-retry.GetRetry())
 				service.RecordPolicyFailure(c, channel.Id, apiErr, decision)
 				service.ProcessChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, info.ApiKey, channel.GetAutoBan()), apiErr, info)
@@ -462,12 +486,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
-			info.SetFirstResponseTime()
 			var event struct {
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`
 			}
 			if err := common.Unmarshal(incoming.body, &event); err != nil {
+				info.SetFirstResponseTime()
 				info.StreamStatus.RecordError("invalid upstream websocket event")
 			} else {
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
@@ -505,6 +529,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						continue
 					}
+					info.SetFirstResponseTime()
 					if accepted {
 						if rejection.Error != nil {
 							code := ""
@@ -534,6 +559,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 					return rejected
 				}
+				// Only frames belonging to this call can start its response clock.
+				info.SetFirstResponseTime()
 				if strings.HasPrefix(event.Type, "response.") {
 					if !accepted {
 						// Like HTTP, bind the session only once upstream accepted the request.

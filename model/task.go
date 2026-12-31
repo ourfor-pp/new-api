@@ -72,6 +72,9 @@ type Task struct {
 	// 禁止返回给用户，内部可能包含key等隐私信息
 	PrivateData TaskPrivateData `json:"-" gorm:"column:private_data;type:json"`
 	Data        json.RawMessage `json:"data" gorm:"type:json"`
+	// Only direct-write reservations on an immediate failure are recoverable.
+	// Older failed tasks may already have been refunded despite a nonzero quota.
+	RefundPending bool `json:"-" gorm:"index"`
 }
 
 func (t *Task) SetData(data any) {
@@ -167,6 +170,7 @@ type TaskRequestPlugins struct {
 }
 
 type TaskExecutionSnapshot struct {
+	Quality     *StatsQualityTask   `json:"quality,omitempty"`
 	RequestID   string              `json:"request_id,omitempty"`
 	RequestPath string              `json:"request_path,omitempty"`
 	TaskPlugin  *TaskPluginSnapshot `json:"task_plugin,omitempty"`
@@ -190,13 +194,15 @@ type TaskPluginAuthorSnapshot struct {
 
 // TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
 type TaskBillingContext struct {
-	ModelPrice      float64                      `json:"model_price,omitempty"`       // 模型单价
-	GroupRatio      float64                      `json:"group_ratio,omitempty"`       // 分组倍率
-	ModelRatio      float64                      `json:"model_ratio,omitempty"`       // 模型倍率
-	OtherRatios     map[string]float64           `json:"other_ratios,omitempty"`      // 附加倍率（时长、分辨率等）
-	OriginModelName string                       `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
-	PerCallBilling  bool                         `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
-	TieredSnapshot  *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
+	SubscriptionResetTime int64                        `json:"subscription_reset_time,omitempty"`
+	SubscriptionRequestID string                       `json:"subscription_request_id,omitempty"`
+	ModelPrice            float64                      `json:"model_price,omitempty"`       // 模型单价
+	GroupRatio            float64                      `json:"group_ratio,omitempty"`       // 分组倍率
+	ModelRatio            float64                      `json:"model_ratio,omitempty"`       // 模型倍率
+	OtherRatios           map[string]float64           `json:"other_ratios,omitempty"`      // 附加倍率（时长、分辨率等）
+	OriginModelName       string                       `json:"origin_model_name,omitempty"` // 模型名称，必须为OriginModelName
+	PerCallBilling        bool                         `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
+	TieredSnapshot        *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
 }
 
 // ResultRetrievable reports whether retrieval surfaces (native query routes,
@@ -564,11 +570,13 @@ func (Task *Task) Insert() error {
 // (for example "data" when the submit route discards the upstream snapshot)
 // while the in-memory task keeps its values for presentation.
 func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) error {
-	tx := DB.WithContext(ctx)
-	if len(omitColumns) > 0 {
-		tx = tx.Omit(omitColumns...)
+	if Task.RefundPending {
+		// A lost acknowledgement must not trigger a second, unguarded refund.
+		return settlementTransaction(func(tx *gorm.DB) error {
+			return tx.WithContext(ctx).Omit(omitColumns...).Create(Task).Error
+		})
 	}
-	return tx.Create(Task).Error
+	return DB.WithContext(ctx).Omit(omitColumns...).Create(Task).Error
 }
 
 type taskSnapshot struct {

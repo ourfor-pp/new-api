@@ -679,6 +679,7 @@
     "Applied changes": "適用済みの変更",
     "Applied upstream model changes to {{count}} channels": "{{count}} 件のチャネルに上流モデルの変更を適用しました",
     "Applied upstream model changes to channel (ID: {{id}})": "チャネル（ID: {{id}}）に上流モデルの変更を適用しました",
+    "Applies only to supported streaming endpoints when the upstream ends the stream without sending any data events. Events containing only role or usage data still count.": "対応するストリーミング API で、上流がデータイベントを一度も送信せずにストリームを終了した場合のみ課金を免除します。ロールや使用量だけのイベントもデータイベントに含まれます。",
     "Applies to": "適用範囲",
     "Applies to custom completion endpoints. JSON map of model → ratio.": "カスタム補完エンドポイントに適用されます。モデル → 比率のJSONマップ。",
     "Apply": "適用",

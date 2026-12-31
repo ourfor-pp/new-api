@@ -13,8 +13,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -118,6 +121,26 @@ func (w *streamResponseWriter) WriteString(s string) (int, error) {
 // Unwrap lets http.ResponseController reach the connection.
 func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
+}
+
+// EmptyStreamError must run before a converter synthesizes usage, an
+// assistant message or a terminal event. Until then an empty attempt can
+// be retried without splicing a second answer into the client's stream.
+func EmptyStreamError(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	if !info.HasChannelMeta() || !info.ChannelSetting.NoChargeEmptyFailure || !info.StreamStatus.EndedWithoutEvent() {
+		return nil
+	}
+	message := i18n.T(c, i18n.MsgRelayUpstreamNoOutput)
+	if text := info.StreamStatus.NonEventText(); text != "" {
+		var errResponse dto.GeneralErrorResponse
+		if common.UnmarshalJsonStr(text, &errResponse) == nil {
+			if msg := errResponse.ToMessage(); msg != "" {
+				text = msg
+			}
+		}
+		message += ": " + text
+	}
+	return types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
 }
 
 // StreamScannerOption customizes StreamScannerHandler behavior.

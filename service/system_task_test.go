@@ -8,8 +8,10 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // withSystemTaskRegistry swaps the package registry for the given handlers for
@@ -105,6 +107,92 @@ func TestSystemTaskSchedulerSkipsDisabled(t *testing.T) {
 
 	runSystemTaskScheduler()
 	assert.Equal(t, int64(0), countSystemTasks(t, handler.taskType))
+}
+
+func TestStatsCleanupRejectsFutureOrMillisecondCutoff(t *testing.T) {
+	truncate(t)
+	now := time.Now()
+	log := &model.Log{Type: model.LogTypeConsume, CreatedAt: now.Unix() - 60, Quota: 77}
+	require.NoError(t, model.LOG_DB.Create(log).Error)
+	for _, cutoff := range []int64{now.Unix() + 3600, now.UnixMilli()} {
+		_, err := StartLogCleanupTask(cutoff)
+		require.Error(t, err)
+		deleted, err := model.DeleteOldLogBatch(t.Context(), cutoff, 500)
+		require.ErrorIs(t, err, model.ErrStatsInvalid)
+		assert.Zero(t, deleted)
+	}
+	require.Zero(t, countSystemTasks(t, model.SystemTaskTypeLogCleanup))
+	// Tasks already queued by an older version must fail before the first delete.
+	task, err := model.CreateSystemTask(model.SystemTaskTypeLogCleanup, LogCleanupPayload{TargetTimestamp: now.UnixMilli()}, LogCleanupState{})
+	require.NoError(t, err)
+	task, claimed, err := model.ClaimSystemTask(task.ID, task.Type, "cleanup-test", common.GetTimestamp()+60)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	runLogCleanupTask(t.Context(), task, "cleanup-test")
+	task, err = model.GetSystemTaskByTaskID(task.TaskID)
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	assert.Equal(t, model.SystemTaskStatusFailed, task.Status)
+	var remaining model.Log
+	require.NoError(t, model.LOG_DB.First(&remaining, log.Id).Error)
+	assert.Equal(t, 77, remaining.Quota)
+}
+
+func TestSystemTaskSchedulerPublishesStatsRollup(t *testing.T) {
+	var handler SystemTaskHandler
+	for _, registered := range registeredSystemTaskHandlers() {
+		if registered.Type() == "stats_rollup" {
+			handler = registered
+			break
+		}
+	}
+	require.NotNil(t, handler)
+	withSystemTaskRegistry(t, handler)
+	t.Setenv("LOG_SQL_DSN", "")
+	t.Setenv("STATS_ROLLUP_ENABLED", "true")
+	t.Setenv("STATS_ROLLUP_WORKER", "false")
+	t.Setenv("STATS_ROLLUP_BATCH_HOURS", "2")
+	t.Setenv("STATS_ROLLUP_EPOCH", "1")
+	t.Setenv("STATS_QUALITY_ENABLED", "false")
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	conn.SetMaxOpenConns(1)
+	previous, logs, master := model.DB, model.LOG_DB, common.IsMasterNode
+	monitor := common.GetPerformanceMonitorConfig()
+	t.Cleanup(func() {
+		common.SetPerformanceMonitorConfig(monitor)
+		model.LOG_DB = nil
+		assert.NoError(t, model.InitStatsRollup())
+		model.DB, model.LOG_DB, common.IsMasterNode = previous, logs, master
+		assert.NoError(t, conn.Close())
+	})
+	common.SetPerformanceMonitorConfig(common.PerformanceMonitorConfig{})
+	common.IsMasterNode, model.DB = true, db
+	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.SystemTask{}, &model.SystemTaskLock{}))
+	hour := time.Now().Unix()/3600*3600 - 3600
+	require.NoError(t, db.Create(&model.Log{Type: model.LogTypeConsume, UserId: 7, CreatedAt: hour, Quota: 42}).Error)
+	require.NoError(t, model.InitLogDB())
+
+	runSystemTaskScheduler()
+	require.Zero(t, countSystemTasks(t, handler.Type()))
+	t.Setenv("STATS_ROLLUP_WORKER", "true")
+	runSystemTaskScheduler()
+	runSystemTaskClaimPass("runner-stats")
+	require.Eventually(t, func() bool {
+		task, err := model.GetLatestSystemTask(handler.Type())
+		return err == nil && task != nil && task.Status == model.SystemTaskStatusSucceeded
+	}, 2*time.Second, 20*time.Millisecond)
+
+	query := model.StatsQuery{ID: "usage", Dataset: "consumption", Metrics: []string{"quota"}}
+	out, err := model.QueryStats(t.Context(), model.StatsAccess{Actor: 7, Owner: 7, MaxRange: 3600}, model.StatsRequest{
+		Scope: "self", Range: model.StatsRange{Start: hour, End: hour + 3600}, Queries: []model.StatsQuery{query},
+	})
+	require.NoError(t, err)
+	usage := out["results"].(map[string]any)["usage"].(map[string]any)
+	assert.False(t, usage["coverage"].(model.StatsCoverage).RawTailIncluded)
+	assert.Equal(t, []map[string]any{{"quota": "42"}}, usage["rows"])
 }
 
 func TestSystemTaskClaimPassDispatchesByType(t *testing.T) {

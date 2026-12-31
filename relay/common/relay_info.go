@@ -238,6 +238,9 @@ type RelayInfo struct {
 	// the request boundary, independently of billing success or failure.
 	PerformanceOutputTokens      int64
 	PerformanceBusinessRejection bool
+	// QualityRetryFirstResponse tracks a retry after a previous attempt
+	// already populated FirstResponseTime. Only quality collection sets it.
+	QualityRetryFirstResponse *time.Time `json:"-"`
 
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options
@@ -1100,13 +1103,16 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 }
 
 func (info *RelayInfo) IsFirstResponsePending() bool {
-	return info != nil && info.isFirstResponse
+	return info != nil && (info.isFirstResponse || info.QualityRetryFirstResponse != nil && info.QualityRetryFirstResponse.IsZero())
 }
 
 func (info *RelayInfo) SetFirstResponseTime() {
 	if info.isFirstResponse {
 		info.FirstResponseTime = time.Now()
 		info.isFirstResponse = false
+	}
+	if retry := info.QualityRetryFirstResponse; retry != nil && retry.IsZero() {
+		*retry = time.Now()
 	}
 }
 

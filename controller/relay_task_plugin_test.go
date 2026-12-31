@@ -15,9 +15,11 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
@@ -684,6 +686,172 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 	}
 }
 
+func TestImmediateTaskSettlementRecoversRolledBackRefund(t *testing.T) {
+	for _, scenario := range []string{"wallet_only", "subscription_only", "subscription_reset"} {
+		t.Run(scenario, func(t *testing.T) {
+			pref := scenario
+			if scenario == "subscription_reset" {
+				pref = "subscription_only"
+			}
+			db := setupTaskBillingDatabase(t)
+			user := model.User{Username: "held", AffCode: "held", Quota: 1000, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Name: "held", Key: "held-test-key", RemainQuota: 1000, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			var sub model.UserSubscription
+			if pref == "subscription_only" {
+				plan := model.SubscriptionPlan{Title: "test", DurationUnit: model.SubscriptionDurationDay, DurationValue: 1,
+					TotalAmount: 1000, QuotaResetPeriod: model.SubscriptionResetNever, Enabled: true}
+				require.NoError(t, db.Create(&plan).Error)
+				now := model.GetDBTimestamp()
+				sub = model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 1000, AmountUsed: 20,
+					StartTime: now, EndTime: now + 3600, Status: "active"}
+				require.NoError(t, db.Create(&sub).Error)
+			}
+			c := taskSubmissionTestContext()
+			info := taskSubmissionRelayInfo(nil)
+			info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
+			info.ForcePreConsume = true
+			info.RequestId = "failed-submit-" + pref
+			info.UserSetting.BillingPreference = pref
+			info.UserSetting.QuotaWarningEnabled = common.GetPointer(false)
+			_, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				require.Nil(t, service.PreConsumeBilling(c, 100, info))
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-token-credit", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Model.(*model.Token); ok {
+						tx.AddError(errors.New("token write failed"))
+					}
+				}))
+				return &relay.TaskSubmitResult{UpstreamTaskID: "failed", Platform: "plugin", Quota: 0,
+					Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "provider declined"}}, nil
+			})
+			require.NotNil(t, taskErr)
+			require.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+			require.NoError(t, db.Callback().Update().Remove("test:fail-token-credit"))
+			var held model.Task
+			require.NoError(t, db.First(&held).Error)
+			require.True(t, held.RefundPending)
+			assert.Equal(t, 100, held.Quota)
+			assert.EqualValues(t, model.TaskStatusFailure, held.Status)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 900, token.RemainQuota)
+			if sub.Id != 0 {
+				require.NoError(t, db.First(&sub, sub.Id).Error)
+				assert.EqualValues(t, 120, sub.AmountUsed)
+			} else {
+				require.NoError(t, db.First(&user, user.Id).Error)
+				assert.Equal(t, 900, user.Quota)
+			}
+
+			wantUsed := int64(20)
+			if scenario == "subscription_reset" {
+				wantUsed = 45
+				require.NoError(t, db.Model(&sub).Updates(map[string]any{"last_reset_time": model.GetDBTimestamp(), "amount_used": wantUsed}).Error)
+			}
+
+			// Poll using only persisted state, then replay a concurrent stale copy.
+			oldFactory := service.GetTaskAdaptorFunc
+			service.GetTaskAdaptorFunc = func(constant.TaskPlatform) service.TaskPollingAdaptor { return nil }
+			t.Cleanup(func() { service.GetTaskAdaptorFunc = oldFactory })
+			service.RunTaskPollingOnce(t.Context(), nil)
+			var done model.Task
+			require.NoError(t, db.First(&done, held.ID).Error)
+			require.False(t, done.RefundPending)
+			assert.Zero(t, done.Quota)
+			require.NoError(t, model.RefundPendingTask(&held))
+			info.Billing.Refund(c)
+			require.NoError(t, info.Billing.Settle(0))
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 1000, token.RemainQuota)
+			assert.Zero(t, token.UsedQuota)
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, 1000, user.Quota)
+			assert.Zero(t, user.UsedQuota)
+			if sub.Id != 0 {
+				require.NoError(t, db.First(&sub, sub.Id).Error)
+				assert.Equal(t, wantUsed, sub.AmountUsed)
+				var record model.SubscriptionPreConsumeRecord
+				require.NoError(t, db.Where("request_id = ?", info.RequestId).First(&record).Error)
+				assert.Equal(t, "refunded", record.Status)
+			}
+		})
+	}
+}
+
+func TestStatsQualityTaskRetryWithoutChannel(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypeSQLite))
+	db := setupTaskBillingDatabase(t)
+	require.NoError(t, db.AutoMigrate(&model.Ability{}))
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	t.Setenv("STATS_QUALITY_ENABLED", "true")
+	require.NoError(t, model.MigrateStatsQuality(db))
+	stop := model.StartStatsQuality()
+	t.Cleanup(stop)
+	previous := common.RetryTimes
+	common.RetryTimes = 1
+	t.Cleanup(func() { common.RetryTimes = previous })
+
+	c := taskSubmissionTestContext()
+	c.Set(common.RequestIdKey, "retry-no-channel")
+	common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+	info := taskSubmissionRelayInfo(nil)
+	info.TokenGroup = "default"
+	_, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		perfmetrics.MarkQualityDispatch(c)
+		// The first channel was pinned. The retry must select from the
+		// empty ability table, leaving Gin's original channel untouched.
+		info.LockedChannel = nil
+		return nil, service.TaskErrorWrapperLocal(errors.New("invalid upstream response"), "parse_error", http.StatusBadGateway)
+	})
+	require.NotNil(t, taskErr)
+	require.Equal(t, "get_channel_failed", taskErr.Code)
+	assert.Equal(t, 1, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
+	stop()
+	var rows []model.StatsQualityEvent
+	require.NoError(t, db.Order("attempt").Find(&rows).Error)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "failure", rows[0].Outcome)
+	assert.Zero(t, rows[0].ChannelID)
+	assert.Zero(t, rows[0].Retries)
+	assert.Zero(t, rows[0].ChannelSwitches)
+	assert.Equal(t, 1, rows[1].ChannelID)
+	assert.Equal(t, "failure", rows[1].Outcome)
+}
+
+func TestStatsQualityExcludesStandaloneTools(t *testing.T) {
+	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypeSQLite))
+	db := setupTaskBillingDatabase(t)
+	t.Setenv("STATS_QUALITY_ENABLED", "true")
+	require.NoError(t, model.MigrateStatsQuality(db))
+	stop := model.StartStatsQuality()
+	t.Cleanup(stop)
+	for _, tc := range []struct {
+		path   string
+		format kittypes.RelayFormat
+	}{
+		{"/v1/alpha/search", kittypes.RelayFormatOpenAIAlphaSearch},
+		{"/v1/tools/search", kittypes.RelayFormatDeepSeekTools},
+		{"/v1/tools/fetch", kittypes.RelayFormatDeepSeekTools},
+		{"/v1/chat/completions", kittypes.RelayFormatOpenAI},
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set(common.RequestIdKey, tc.path)
+		c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("{"))
+		c.Request.Header.Set("Content-Type", "application/json")
+		Relay(c, tc.format)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	}
+	stop()
+	var rows []model.StatsQualityEvent
+	require.NoError(t, db.Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "/v1/chat/completions", rows[0].RequestID)
+	assert.Equal(t, "rejected", rows[0].Outcome)
+}
+
 // Exercise real route preparation, channel re-pinning and wallet/token/
 // subscription accounting. Only selection of the second channel is
 // deterministic here.
@@ -825,6 +993,14 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 			info.UserGroup, info.OriginModelName = "default", "document-model"
 			info.UserSetting.BillingPreference = tc.billingPref
 			info.PublicTaskID, info.LockedChannel = model.GenerateTaskID(), &channels[0]
+			var stopQuality func()
+			if tc.status == http.StatusBadRequest && common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+				c.Set(common.RequestIdKey, info.RequestId)
+				t.Setenv("STATS_QUALITY_ENABLED", "true")
+				require.NoError(t, model.MigrateStatsQuality(db))
+				stopQuality = model.StartStatsQuality()
+				t.Cleanup(stopQuality)
+			}
 			outcome, taskErr := executeTaskSubmissionWith(c, info, func(ctx *gin.Context, ri *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 				if ri.RetryIndex == 1 && tc.status == 0 {
 					return nil, service.TaskErrorWrapperLocal(errors.New("local failure"), "local", 500)
@@ -842,6 +1018,15 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 				expectedCalls = 1
 			}
 			require.Equal(t, expectedCalls, calls.Load(), "%+v", taskErr)
+			if stopQuality != nil {
+				stopQuality()
+				var rows []model.StatsQualityEvent
+				require.NoError(t, db.Where("request_id = ?", info.RequestId).Order("attempt").Find(&rows).Error)
+				require.Len(t, rows, 3)
+				assert.Equal(t, "rejected", rows[0].Outcome)
+				assert.Equal(t, "failure", rows[1].Outcome)
+				assert.Equal(t, "rejected", rows[2].Outcome)
+			}
 			var tasks int64
 			require.NoError(t, db.Model(&model.Task{}).Where("user_id = ?", user.Id).Count(&tasks).Error)
 			if tc.status == 200 {

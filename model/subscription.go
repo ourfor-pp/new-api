@@ -515,7 +515,7 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 			return nil, common.NewMessage("Purchase limit for this plan has been reached")
 		}
 	}
-	nowUnix := GetDBTimestamp()
+	nowUnix := dbTimestamp(tx)
 	now := time.Unix(nowUnix, 0)
 	endUnix, err := calcPlanEndTime(now, plan)
 	if err != nil {
@@ -606,7 +606,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if order.Status != common.TopUpStatusPending {
 			return ErrSubscriptionOrderStatusInvalid
 		}
-		plan, err := GetSubscriptionPlanById(order.PlanId)
+		plan, err := getSubscriptionPlanByIdTx(tx, order.PlanId)
 		if err != nil {
 			return err
 		}
@@ -1148,6 +1148,7 @@ func AdminResetPlanSubscriptions(planId int, advanceResetTime bool) (*Subscripti
 }
 
 type SubscriptionPreConsumeResult struct {
+	LastResetTime      int64
 	UserSubscriptionId int
 	PreConsumed        int64
 	AmountTotal        int64
@@ -1347,6 +1348,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			returnValue.AmountTotal = sub.AmountTotal
 			returnValue.AmountUsedBefore = sub.AmountUsed
 			returnValue.AmountUsedAfter = sub.AmountUsed
+			returnValue.LastResetTime = sub.LastResetTime
 			return nil
 		}
 
@@ -1394,6 +1396,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 					returnValue.AmountTotal = sub.AmountTotal
 					returnValue.AmountUsedBefore = sub.AmountUsed
 					returnValue.AmountUsedAfter = sub.AmountUsed
+					returnValue.LastResetTime = sub.LastResetTime
 					return nil
 				}
 				return err
@@ -1407,6 +1410,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			returnValue.AmountTotal = sub.AmountTotal
 			returnValue.AmountUsedBefore = usedBefore
 			returnValue.AmountUsedAfter = sub.AmountUsed
+			returnValue.LastResetTime = sub.LastResetTime
 			return nil
 		}
 		return fmt.Errorf("subscription quota insufficient, need=%d", amount)
@@ -1542,7 +1546,7 @@ func PostConsumeSubscriptionQuota(userSubscriptionId int, delta int64, token *Se
 	if delta == 0 {
 		return nil
 	}
-	return settleQuota(delta, token, 0, func(tx *gorm.DB) error {
+	return settleQuota(delta, token, 0, nil, func(tx *gorm.DB) error {
 		return postConsumeUserSubscriptionDeltaTx(tx, userSubscriptionId, delta)
 	})
 }
@@ -1579,7 +1583,7 @@ func SettleSubscriptionQuota(userSubscriptionId int, delta int64, token *Settlem
 	if delta == 0 {
 		return 0, nil
 	}
-	err = settleQuota(delta, token, 0, func(tx *gorm.DB) error {
+	err = settleQuota(delta, token, 0, nil, func(tx *gorm.DB) error {
 		var sub UserSubscription
 		if err := lockForUpdate(tx).
 			Where("id = ?", userSubscriptionId).

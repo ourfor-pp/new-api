@@ -3,18 +3,25 @@ package perfmetrics
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestClassifyRelayOutcome(t *testing.T) {
@@ -377,4 +384,199 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			})
 		})
 	}
+}
+
+func setupStatsQualityDatabase(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "quality.db")), &gorm.Config{})
+	require.NoError(t, err)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	old, typeBefore := model.LOG_DB, common.LogDatabaseType()
+	model.LOG_DB = db
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.LOG_DB = old
+		common.SetLogDatabaseType(typeBefore)
+		require.NoError(t, conn.Close())
+	})
+	t.Setenv("STATS_QUALITY_ENABLED", "false")
+	require.NoError(t, model.MigrateStatsQuality(db))
+	assert.False(t, db.Migrator().HasTable(&model.StatsQualityEvent{}))
+	t.Setenv("STATS_QUALITY_ENABLED", "true")
+	require.NoError(t, model.MigrateStatsQuality(db))
+	return db
+}
+
+func TestStatsQualityStreamRetry(t *testing.T) {
+	db := setupStatsQualityDatabase(t)
+	stop := model.StartStatsQuality()
+	t.Cleanup(stop)
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+		c.Set(common.RequestIdKey, "stream-retry")
+		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
+		info := relaycommon.GenRelayInfoClaude(c, nil)
+		info.IsStream = true
+		BeginQuality(c)
+		BeginQualityAttempt(c)
+		common.SetContextKey(c, constant.ContextKeyChannelId, 7)
+		MarkQualityDispatch(c)
+		time.Sleep(100 * time.Millisecond)
+		info.SetFirstResponseTime()
+		original := info.FirstResponseTime
+		EndQualityAttempt(c, info, types.WithClaudeError(types.ClaudeError{Type: "overloaded_error"}, 500))
+
+		// A local build error must neither count as a dispatch nor erase
+		// the channel used for the previous upstream call.
+		BeginQualityAttempt(c)
+		common.SetContextKey(c, constant.ContextKeyChannelId, 8)
+		EndQualityAttempt(c, info, types.NewError(errors.New("build failed"), types.ErrorCodeDoRequestFailed))
+		time.Sleep(50 * time.Millisecond)
+		BeginQualityAttempt(c)
+		common.SetContextKey(c, constant.ContextKeyChannelId, 9)
+		MarkQualityDispatch(c)
+		time.Sleep(250 * time.Millisecond)
+		if info.IsFirstResponsePending() {
+			info.SetFirstResponseTime()
+		}
+		time.Sleep(50 * time.Millisecond)
+		info.SetFirstResponseTime()
+		info.PerformanceOutputTokens = 17
+		EndQualityAttempt(c, info, nil)
+		var apiErr *types.NewAPIError
+		EndQuality(c, &info, &apiErr)
+		assert.Equal(t, original, info.FirstResponseTime, "preserve the consume log timestamp")
+	})
+	stop()
+	var rows []model.StatsQualityEvent
+	require.NoError(t, db.Order("attempt").Find(&rows).Error)
+	require.Len(t, rows, 3)
+	assert.Equal(t, 1, rows[0].Retries)
+	assert.Equal(t, 1, rows[0].ChannelSwitches)
+	assert.Equal(t, 9, rows[0].ChannelID)
+	assert.Equal(t, "failure", rows[1].Outcome)
+	assert.Equal(t, 7, rows[1].ChannelID)
+	assert.Equal(t, 9, rows[2].ChannelID)
+	for idx, want := range map[int]int64{0: 400, 2: 250} {
+		assert.Equal(t, "success", rows[idx].Outcome)
+		require.NotNil(t, rows[idx].TTFTMS)
+		assert.Equal(t, want, *rows[idx].TTFTMS)
+		assert.Equal(t, int64(50), rows[idx].GenerationMS)
+		assert.Equal(t, int64(17), rows[idx].OutputTokens)
+	}
+}
+
+func TestStatsQualityLocalPluginRejection(t *testing.T) {
+	info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
+	info.StreamStatus.MarkCancelled()
+	for _, code := range []types.ErrorCode{types.ErrorCodeRequestRejected, types.ErrorCodeResponseRejected} {
+		rejected := types.NewErrorWithStatusCode(errors.New("blocked"), code, 400)
+		assert.Equal(t, "rejected", qualityOutcome(t.Context(), info, rejected))
+	}
+	failed := types.NewErrorWithStatusCode(errors.New("plugin error"), types.ErrorCodeRequestPluginFailed, 500)
+	assert.Equal(t, "failure", qualityOutcome(t.Context(), info, failed))
+	assert.Equal(t, "cancelled", qualityOutcome(t.Context(), info, nil))
+}
+
+func TestStatsQualityImmediateTaskOutput(t *testing.T) {
+	db := setupStatsQualityDatabase(t)
+	stop := model.StartStatsQuality()
+	t.Cleanup(stop)
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			id     string
+			result relaycommon.TaskInfo
+		}{
+			{"output", relaycommon.TaskInfo{CompletionTokens: 13, TotalTokens: 17}},
+			{"total-only", relaycommon.TaskInfo{TotalTokens: 17}},
+			{"units", relaycommon.TaskInfo{CompletionTokens: 13, TotalTokens: 13, UsageFacts: map[string]any{"upstreamUnits": 13.0}}},
+		} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+			c.Set(jsplugin.ContextKeyProtocolRequest, jsplugin.ProtocolRequestContext{Protocol: types.RelayFormatOpenAIResponses, Stream: true})
+			c.Set(common.RequestIdKey, tc.id)
+			info := &relaycommon.RelayInfo{TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+			task := &model.Task{Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{Execution: &model.TaskExecutionSnapshot{RequestID: tc.id}}}
+			tc.result.Status = model.TaskStatusSuccess
+			BeginQuality(c)
+			time.Sleep(100 * time.Millisecond)
+			MarkQualityDispatch(c)
+			time.Sleep(300 * time.Millisecond)
+			EndQualityTaskAttempt(c, info, nil, task.Platform, &tc.result)
+			PrepareQualityTask(c, task, info)
+			QualityTaskCreated(c, task, &tc.result)
+			var apiErr *types.NewAPIError
+			EndQuality(c, &info, &apiErr)
+		}
+	})
+	stop()
+	var rows []model.StatsQualityEvent
+	require.NoError(t, db.Order("request_id, attempt").Find(&rows).Error)
+	require.Len(t, rows, 6)
+	for _, row := range rows {
+		assert.True(t, row.IsStream)
+		assert.Nil(t, row.TTFTMS)
+		if row.RequestID == "output" {
+			assert.Equal(t, int64(13), row.OutputTokens)
+			assert.Equal(t, int64(400-100*row.Attempt), row.GenerationMS)
+		} else {
+			assert.Zero(t, row.OutputTokens)
+			assert.Zero(t, row.GenerationMS)
+		}
+	}
+}
+
+// A successful submission starts polling. Only a terminal transition after
+// restoring private task data may emit the request result.
+func TestStatsQualityAsyncTaskAfterRestart(t *testing.T) {
+	db := setupStatsQualityDatabase(t)
+	stop := model.StartStatsQuality()
+	t.Cleanup(stop)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	c.Set(jsplugin.ContextKeyProtocolRequest, jsplugin.ProtocolRequestContext{Protocol: types.RelayFormatOpenAIResponses, Stream: true})
+	c.Set(common.RequestIdKey, "async-test")
+	common.SetContextKey(c, constant.ContextKeyUserId, 7)
+	common.SetContextKey(c, constant.ContextKeyTokenId, 8)
+	common.SetContextKey(c, constant.ContextKeyChannelId, 10)
+	common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-time.Second))
+	info := &relaycommon.RelayInfo{OriginModelName: "video"}
+	task := &model.Task{UserId: 7, ChannelId: 10, Status: model.TaskStatusSubmitted, Properties: model.Properties{OriginModelName: "video"},
+		PrivateData: model.TaskPrivateData{TokenId: 8, Execution: &model.TaskExecutionSnapshot{RequestID: "async-test"}}}
+	BeginQuality(c)
+	MarkQualityDispatch(c)
+	MarkQualityDispatch(c)
+	EndQualityAttempt(c, info, nil)
+	PrepareQualityTask(c, task, info)
+	QualityTaskCreated(c, task, nil)
+	var apiErr *types.NewAPIError
+	EndQuality(c, &info, &apiErr)
+	stop()
+	var observed []model.StatsQualityEvent
+	require.NoError(t, db.Find(&observed).Error)
+	require.Len(t, observed, 1)
+	assert.Equal(t, 1, observed[0].Attempt)
+	assert.True(t, observed[0].IsStream)
+	assert.False(t, info.IsStream, "the upstream submission remains non-streaming")
+	saved, err := task.PrivateData.Value()
+	require.NoError(t, err)
+	task.PrivateData = model.TaskPrivateData{}
+	require.NoError(t, task.PrivateData.Scan(saved))
+	stop = model.StartStatsQuality()
+	t.Cleanup(stop)
+	task.Status = model.TaskStatusSuccess
+	result := &relaycommon.TaskInfo{CompletionTokens: 17, TotalTokens: 54}
+	RecordQualityTask(task, result)
+	RecordQualityTask(task, result)
+	stop()
+	require.NoError(t, db.Order("attempt").Find(&observed).Error)
+	require.Len(t, observed, 2)
+	assert.Zero(t, observed[0].Attempt)
+	assert.Equal(t, "success", observed[0].Outcome)
+	assert.True(t, observed[0].IsStream)
+	assert.Nil(t, observed[0].TTFTMS)
+	assert.Equal(t, int64(17), observed[0].OutputTokens)
+	assert.Equal(t, 8, observed[0].TokenID)
 }

@@ -1,0 +1,72 @@
+// Run only in the synthetic workspace. The normal worker stays off during timing.
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	data, err := os.ReadFile("synthetic.end")
+	must(err)
+	end, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	must(err)
+	before, err := os.Lstat("synthetic.db")
+	must(err)
+	if !before.Mode().IsRegular() || os.Getenv("SQL_DSN") != "" || os.Getenv("LOG_SQL_DSN") != "" {
+		panic("requires an isolated SQLite fixture")
+	}
+	common.IsMasterNode = true
+	common.SQLitePath = strings.Replace(common.SQLitePath, "one-api.db?", "synthetic.db?mode=rw&", 1)
+	if !strings.HasPrefix(common.SQLitePath, "synthetic.db?") {
+		panic("unexpected SQLite path")
+	}
+	started := time.Now()
+	must(model.InitDB())
+	must(model.InitLogDB())
+	var version string
+	must(model.LOG_DB.Raw("SELECT sqlite_version()").Scan(&version).Error)
+	fmt.Println("go", runtime.Version(), "sqlite", version, "migration", time.Since(started))
+	var state struct{ NonEmpty, Matching int64 }
+	must(model.LOG_DB.Raw(`SELECT COUNT(*) AS non_empty,
+		COALESCE(SUM(CASE WHEN s.projected_rows=(SELECT COUNT(*) FROM stats_usage_hours h
+			WHERE h.bucket_start=s.bucket_start) THEN 1 ELSE 0 END),0) AS matching
+		FROM stats_bucket_states s WHERE s.epoch<>'' AND source_count>0`).Scan(&state).Error)
+	fmt.Println("before_rebuild", "nonempty", state.NonEmpty, "matching_projected_rows", state.Matching)
+	if os.Getenv("CHECK_ONLY") == "1" {
+		must(model.CloseDB())
+		return
+	}
+	var first int64
+	must(model.LOG_DB.Model(&model.Log{}).Select("MIN(created_at)").Scan(&first).Error)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	started = time.Now()
+	n := 0
+	for hour := first - first%3600; hour+3600 <= end; hour += 3600 {
+		must(model.RebuildStatsHour(ctx, hour))
+		n++
+		if n%250 == 0 {
+			fmt.Println("hours", n, "elapsed", time.Since(started))
+		}
+	}
+	fmt.Println("hours", n, "elapsed", time.Since(started))
+	must(model.CloseDB())
+	after, err := os.Stat("synthetic.db")
+	must(err)
+	fmt.Println("before_bytes", before.Size(), "after_bytes", after.Size(), "growth", after.Size()-before.Size())
+}

@@ -318,6 +318,8 @@ describe("don't charge failures without output quick option", () => {
     await user.click(toggle)
     const dialog = await screen.findByRole('alertdialog')
     expect(dialog).toHaveTextContent("Don't charge failures without output?")
+    expect(dialog).toHaveTextContent(/supported streaming endpoints/i)
+    expect(dialog).toHaveTextContent(/role or usage/i)
     expect(dialog).toHaveTextContent(
       'The upstream may still bill; you cover the loss yourself'
     )

@@ -153,6 +153,11 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 		return sendChunk(geminiResponse)
 	})
 	if streamAPIError != nil {
+		// The converter would otherwise start a new stream just to report
+		// this failure, committing the response before a retry.
+		if info.StreamStatus.EndedWithoutEvent() {
+			return usage, streamAPIError
+		}
 		if failResponsesStream(streamAPIError) && streamErr == nil {
 			return usage, nil
 		}

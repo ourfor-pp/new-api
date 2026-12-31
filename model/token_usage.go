@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
 )
 
 var ErrTokenUsageInvalid = errors.New("积分统计参数无效")
@@ -100,7 +101,7 @@ func readCurrentTokenSnapshot(ctx context.Context, owner, id int) (Token, error)
 }
 
 func ReadTokenUsageDaily(ctx context.Context, owner, id, days int, now time.Time) (TokenUsageDaily, error) {
-	if days != 7 && days != 30 {
+	if owner <= 0 || id <= 0 || (days != 7 && days != 30) {
 		return TokenUsageDaily{}, ErrTokenUsageInvalid
 	}
 	var token Token
@@ -121,10 +122,20 @@ func ReadTokenUsageDaily(ctx context.Context, owner, id, days int, now time.Time
 		Quota    int64
 		Requests int64
 	}
-	err := LOG_DB.WithContext(ctx).Model(&Log{}).
-		Select("created_at - ((created_at + 28800) % 86400) AS day_start, COALESCE(SUM(quota),0) AS quota, COUNT(*) AS requests").
-		Where("token_id = ? AND user_id = ? AND type = ? AND created_at >= ? AND created_at < ?", id, owner, LogTypeConsume, start.Unix(), through.Unix()).
-		Group("day_start").Order("day_start").Scan(&rows).Error
+	readDays := func(tx *gorm.DB) error {
+		base, count, err := legacyConsumptionRows(tx, owner, id, start.Unix(), through.Unix(), consumptionNumbers)
+		if err != nil {
+			return err
+		}
+		return base.Select("created_at - ((created_at + 28800) % 86400) AS day_start, COALESCE(SUM(quota),0) AS quota, " + count + " AS requests").
+			Group("day_start").Order("day_start").Scan(&rows).Error
+	}
+	var err error
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		err = readDays(LOG_DB.WithContext(ctx))
+	} else {
+		err = statsReadTx(ctx, readDays)
+	}
 	if err != nil {
 		return TokenUsageDaily{}, err
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -174,7 +176,6 @@ func StripeWebhook(c *gin.Context) {
 	}
 
 	signature := c.GetHeader("Stripe-Signature")
-	logger.LogInfo(ctx, common.LogText("Stripe webhook received request path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, string(payload)))
 	event, err := webhook.ConstructEventWithOptions(payload, signature, setting.StripeWebhookSecret, webhook.ConstructEventOptions{
 		IgnoreAPIVersionMismatch: true,
 	})
@@ -194,6 +195,18 @@ func StripeWebhook(c *gin.Context) {
 	}
 	sessionID, _ := event.Data.Object["id"].(string)
 	tradeNo := stripeTradeNo(sessionID)
+	if ref, _ := event.Data.Object["client_reference_id"].(string); legacyStripeReference.MatchString(ref) {
+		handled, err := reconcileLegacyStripeCheckout(ctx, event, tradeNo, ref, callerIp)
+		if err != nil {
+			logger.LogError(ctx, common.LogText("Stripe legacy checkout needs reconciliation event_id=%q session_key=%s trade_no=%s reason=%q. Verify STRIPE_LEGACY_CHECKOUTS and retry the event", event.ID, tradeNo, ref, err.Error()))
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+			return
+		}
+		if handled {
+			c.Status(http.StatusOK)
+			return
+		}
+	}
 	switch event.Type {
 	case stripe.EventTypeCheckoutSessionCompleted:
 		sessionCompleted(ctx, event, tradeNo, callerIp)
@@ -208,6 +221,132 @@ func StripeWebhook(c *gin.Context) {
 	}
 
 	c.Status(http.StatusOK)
+}
+
+var legacyStripeReference = regexp.MustCompile(`^(sub_)?ref_[0-9a-f]{40}$`)
+
+// Pre-rc.53 orders stored no session ID. An administrator must first verify
+// the original server-created Checkout Session, line items, owner and Stripe
+// amount (minor units) offline. TopUp.Money includes the credit multiplier.
+// STRIPE_LEGACY_CHECKOUTS is a JSON array, for example
+// [{"session_key":"stripe_0123456789abcdef0123456789abcdef","trade_no":"ref_0123456789abcdef0123456789abcdef01234567","amount_total":950,"currency":"usd"}]
+// Derive session_key from the verified ID as stripe_ plus the first 32 lower-case
+// hex digits of SHA-256. A 503 flags a checkout for reconciliation and retries.
+// After deploying approvals on all nodes, resend the original event in Stripe.
+func reconcileLegacyStripeCheckout(ctx context.Context, event stripe.Event, sessionKey, ref, callerIP string) (bool, error) {
+	status, target := stripe.CheckoutSessionStatusComplete, common.TopUpStatusSuccess
+	switch event.Type {
+	case stripe.EventTypeCheckoutSessionCompleted:
+		if event.GetObjectValue("payment_status") == "unpaid" {
+			return true, nil // Await the asynchronous outcome.
+		}
+	case stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded:
+	case stripe.EventTypeCheckoutSessionExpired:
+		status, target = stripe.CheckoutSessionStatusExpired, common.TopUpStatusExpired
+	case stripe.EventTypeCheckoutSessionAsyncPaymentFailed:
+		target = common.TopUpStatusFailed
+	default:
+		return false, nil
+	}
+	if sessionKey == "" {
+		return true, errors.New("missing session ID")
+	}
+	// A current order always wins, even if the legacy mapping was misconfigured.
+	db := model.DB.WithContext(ctx)
+	for _, table := range []any{&model.TopUp{}, &model.SubscriptionOrder{}} {
+		var count int64
+		if err := db.Model(table).Where("trade_no = ?", sessionKey).Count(&count).Error; err != nil {
+			return true, err
+		}
+		if count != 0 {
+			return false, nil
+		}
+	}
+	LockOrder(ref)
+	defer UnlockOrder(ref)
+	var table any = &model.TopUp{}
+	mode := stripe.CheckoutSessionModePayment
+	if strings.HasPrefix(ref, "sub_ref_") {
+		table, mode = &model.SubscriptionOrder{}, stripe.CheckoutSessionModeSubscription
+	}
+	var order struct{ Status, PaymentProvider, PaymentMethod string }
+	if err := db.Model(table).Where("trade_no = ?", ref).Take(&order).Error; err != nil {
+		return true, err
+	}
+	if order.PaymentProvider != model.PaymentProviderStripe || order.PaymentMethod != model.PaymentMethodStripe {
+		return true, model.ErrPaymentMethodMismatch
+	}
+	if order.Status == target || order.Status == common.TopUpStatusSuccess {
+		return true, nil // Repeated delivery after the approval was removed.
+	}
+	if order.Status != common.TopUpStatusPending {
+		return true, errors.New("legacy order is no longer pending")
+	}
+	keyMode := "_test_"
+	if event.Livemode {
+		keyMode = "_live_"
+	}
+	if !strings.HasPrefix(setting.StripeApiSecret, "sk"+keyMode) && !strings.HasPrefix(setting.StripeApiSecret, "rk"+keyMode) {
+		return true, errors.New("Stripe account mode mismatch")
+	}
+	var checkout stripe.CheckoutSession
+	if common.Unmarshal(event.Data.Raw, &checkout) != nil || checkout.Object != "checkout.session" ||
+		checkout.Mode != mode || checkout.Status != status || checkout.PaymentLink != nil || checkout.Livemode != event.Livemode ||
+		checkout.ClientReferenceID != ref || !strings.HasPrefix(checkout.ID, "cs"+keyMode) || stripeTradeNo(checkout.ID) != sessionKey {
+		return true, errors.New("inconsistent Checkout Session")
+	}
+	if err := verifyLegacyStripeApproval(sessionKey, ref, checkout.AmountTotal, checkout.Currency); err != nil {
+		return true, err
+	}
+	if target != common.TopUpStatusSuccess {
+		if checkout.PaymentStatus != stripe.CheckoutSessionPaymentStatusUnpaid {
+			return true, errors.New("inconsistent unsuccessful payment")
+		}
+		if mode == stripe.CheckoutSessionModePayment {
+			return true, model.UpdatePendingTopUpStatus(ref, model.PaymentProviderStripe, target)
+		}
+		if target == common.TopUpStatusExpired {
+			return true, model.ExpireSubscriptionOrder(ref, model.PaymentProviderStripe)
+		}
+		return true, db.Model(table).Where("trade_no = ? AND payment_provider = ? AND status = ?", ref, model.PaymentProviderStripe, common.TopUpStatusPending).
+			Updates(map[string]any{"status": target, "complete_time": common.GetTimestamp()}).Error
+	}
+	if checkout.PaymentStatus != stripe.CheckoutSessionPaymentStatusPaid || checkout.Customer == nil || checkout.Customer.ID == "" {
+		return true, errors.New("expected a paid session and a Stripe customer")
+	}
+	logger.LogInfo(ctx, common.LogText("Stripe verified legacy checkout event_id=%q session_key=%s trade_no=%s", event.ID, sessionKey, ref))
+	if mode == stripe.CheckoutSessionModeSubscription {
+		return true, model.CompleteSubscriptionOrder(ref, stripeSubscriptionPayload(event, checkout.Customer.ID), model.PaymentProviderStripe, "")
+	}
+	return true, model.Recharge(ref, checkout.Customer.ID, callerIP)
+}
+
+func verifyLegacyStripeApproval(sessionKey, ref string, amount int64, currency stripe.Currency) error {
+	var approvals []struct {
+		SessionKey  string `json:"session_key"`
+		TradeNo     string `json:"trade_no"`
+		AmountTotal int64  `json:"amount_total"`
+		Currency    string `json:"currency"`
+	}
+	raw := os.Getenv("STRIPE_LEGACY_CHECKOUTS")
+	if raw == "" || common.DecodeStrictJsonBody(strings.NewReader(raw), &approvals) != nil {
+		return errors.New("missing or invalid legacy approvals")
+	}
+	matched := false
+	for _, approval := range approvals {
+		if approval.SessionKey != sessionKey && approval.TradeNo != ref {
+			continue
+		}
+		if matched || approval.SessionKey != sessionKey || approval.TradeNo != ref ||
+			amount <= 0 || approval.AmountTotal != amount || len(currency) != 3 || approval.Currency != string(currency) {
+			return errors.New("ambiguous or mismatched legacy approval")
+		}
+		matched = true
+	}
+	if !matched {
+		return errors.New("legacy checkout has not been approved")
+	}
+	return nil
 }
 
 func sessionCompleted(ctx context.Context, event stripe.Event, referenceId, callerIp string) {
@@ -273,6 +412,15 @@ func sessionAsyncPaymentFailed(ctx context.Context, referenceId, callerIp string
 	logger.LogInfo(ctx, common.LogText("Stripe top-up order marked as failed trade_no=%s client_ip=%s", referenceId, callerIp))
 }
 
+func stripeSubscriptionPayload(event stripe.Event, customerID string) string {
+	return common.GetJsonString(map[string]any{
+		"customer":     customerID,
+		"amount_total": event.GetObjectValue("amount_total"),
+		"currency":     strings.ToUpper(event.GetObjectValue("currency")),
+		"event_type":   string(event.Type),
+	})
+}
+
 // fulfillOrder is the shared logic for crediting quota after payment is confirmed.
 func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, customerId string, callerIp string) {
 	if len(referenceId) == 0 {
@@ -282,13 +430,7 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, c
 
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
-	payload := map[string]any{
-		"customer":     customerId,
-		"amount_total": event.GetObjectValue("amount_total"),
-		"currency":     strings.ToUpper(event.GetObjectValue("currency")),
-		"event_type":   string(event.Type),
-	}
-	if err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(payload), model.PaymentProviderStripe, ""); err == nil {
+	if err := model.CompleteSubscriptionOrder(referenceId, stripeSubscriptionPayload(event, customerId), model.PaymentProviderStripe, ""); err == nil {
 		logger.LogInfo(ctx, common.LogText("Stripe subscription order processed trade_no=%s event_type=%s client_ip=%s", referenceId, string(event.Type), callerIp))
 		return
 	} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {

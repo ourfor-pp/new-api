@@ -1,0 +1,148 @@
+// Compile against both variants. Never point this at the timed read fixture.
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// Hold two report readers open for the duration of the insert burst.
+// Their fixed end is before every write. Each result must reconcile.
+func reports(name string, end int64, stop <-chan struct{}, done chan<- error) {
+	day := (end+28800)/86400*86400 - 28800
+	start := day - 29*86400
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	var total time.Duration
+	var initial int64
+	for n := 1; ; n++ {
+		began := time.Now()
+		var sum int64
+		if name == "summary" {
+			summary, err := model.ReadManagerUsageSummary(ctx, 101, start, end, day-6*86400, 86400, time.Now())
+			if err != nil {
+				done <- err
+				return
+			}
+			for _, status := range summary.Sources {
+				if status != "" {
+					done <- fmt.Errorf("incomplete summary")
+					return
+				}
+			}
+			for _, r := range summary.Flow {
+				sum += r.Quota
+			}
+		} else {
+			cost, err := model.ReadManagerCostBreakdown(ctx, 101, common.RoleAdminUser, start, end, 86400, time.Now())
+			if err != nil {
+				done <- err
+				return
+			}
+			for _, r := range cost.Items {
+				sum += r.Quota
+			}
+		}
+		total += time.Since(began)
+		if sum <= 0 || (n > 1 && initial != sum) {
+			done <- fmt.Errorf("report total changed")
+			return
+		}
+		initial = sum
+		select {
+		case <-stop:
+			fmt.Println(name, "n", n, "mean", total/time.Duration(n), "quota", sum)
+			done <- nil
+			return
+		default:
+		}
+	}
+}
+
+func main() {
+	f, err := os.Lstat("writes.db")
+	must(err)
+	if !f.Mode().IsRegular() || os.Getenv("SQL_DSN") != "" || os.Getenv("LOG_SQL_DSN") != "" {
+		panic("requires synthetic writes.db")
+	}
+	common.SQLitePath = strings.Replace(common.SQLitePath, "one-api.db?", "writes.db?mode=rw&", 1)
+	if !strings.HasPrefix(common.SQLitePath, "writes.db?") {
+		panic("unexpected SQLite path")
+	}
+	common.IsMasterNode = true
+	common.RedisEnabled = false
+	must(model.InitDB())
+	must(model.InitLogDB())
+	gin.SetMode(gin.ReleaseMode)
+	gin.DefaultWriter = io.Discard
+	c, _ := gin.CreateTestContext(nil)
+	c.Set("username", "fixture101")
+	other := model.NewLogOther()
+	other.SetPublic("cache_tokens", 15)
+	other.SetPublic("cache_write_tokens", 5)
+	other.SetAdmin("padding", strings.Repeat("x", 560))
+	params := model.RecordConsumeLogParams{TokenId: 1, TokenName: "token1", ModelName: "model-2", ChannelId: 3, Group: "default", PromptTokens: 500, CompletionTokens: 100, Quota: 333, UseTimeSeconds: 1, Other: other}
+	var high int64
+	must(model.LOG_DB.Model(&model.Log{}).Select("max(id)").Scan(&high).Error)
+	if high != 1383922 {
+		panic("use a fresh copy of synthetic.db")
+	}
+	const warmup = 100
+	mixed := os.Getenv("MIXED") == "1"
+	samples := 900 * 4
+	if mixed {
+		samples = 900
+	}
+	times := make([]time.Duration, 0, samples)
+	data, err := os.ReadFile("synthetic.end")
+	must(err)
+	end, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	must(err)
+	stop := make(chan struct{})
+	done := make(chan error, 2)
+	for i := range warmup + samples {
+		if mixed && i == warmup {
+			go reports("summary", end, stop, done)
+			go reports("cost", end, stop, done)
+		}
+		c.Set(common.RequestIdKey, fmt.Sprintf("insert-%030d", i))
+		start := time.Now()
+		model.RecordConsumeLog(c, 101, params)
+		elapsed := time.Since(start)
+		if i >= warmup {
+			times = append(times, elapsed)
+		}
+	}
+	if mixed {
+		close(stop)
+		must(<-done)
+		must(<-done)
+	}
+	var observed struct{ Records, UniqueIDs, Billed int64 }
+	must(model.LOG_DB.Model(&model.Log{}).Select("count(*) AS records,count(DISTINCT request_id) AS unique_ids,sum(quota) AS billed").Where("id > ? AND user_id = 101 AND token_id = 1 AND type = 2", high).Scan(&observed).Error)
+	if observed.Records != int64(warmup+samples) || observed.UniqueIDs != observed.Records || observed.Billed != observed.Records*333 {
+		panic("insert mismatch")
+	}
+	wal, err := os.Stat("writes.db-wal")
+	must(err)
+	fmt.Println("wal_before_close_bytes", wal.Size())
+	must(model.CloseDB())
+	slices.Sort(times)
+	fmt.Println("validated", observed.Records, "timed", samples, "p50 p95 p99", times[samples/2-1], times[samples*95/100-1], times[samples*99/100-1])
+}

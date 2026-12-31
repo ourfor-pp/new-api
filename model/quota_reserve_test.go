@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -115,8 +116,56 @@ func TestRefundQuotaReservationsDatabaseMatrix(t *testing.T) {
 					batchUpdate()
 					assert.Equal(t, 3000, getUserQuotaFromDB(t, user.Id), "refund is not queued again")
 					assert.Equal(t, 3000, getTokenFromDB(t, token.Id).RemainQuota)
+					t.Run("wallet_reminder", testWalletQuotaReminderAfterRefund)
 				})
 			}
+		})
+	}
+}
+
+func testWalletQuotaReminderAfterRefund(t *testing.T) {
+	previousThreshold := common.QuotaRemindThreshold
+	common.QuotaRemindThreshold = 70
+	t.Cleanup(func() { common.QuotaRemindThreshold = previousThreshold })
+
+	for _, tc := range []struct {
+		name   string
+		refund func(int, int) error
+	}{
+		{"task", func(id, amount int) error { return IncreaseUserQuota(id, amount, false) }},
+		{"reservation", RefundUserQuotaReservation},
+		{"settlement", func(id, amount int) error { return SettleWalletQuota(id, -amount, nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := createReserveTestUser(t, 100)
+			user.SetSetting(dto.UserSetting{QuotaWarningThreshold: 100})
+			require.NoError(t, DB.Model(&user).Update("setting", user.Setting).Error)
+			t.Cleanup(func() { require.NoError(t, ClearWalletQuotaReminder(user.Id)) })
+
+			for range 2 {
+				reserved, err := TryReserveUserQuota(user.Id, 10)
+				require.NoError(t, err)
+				require.True(t, reserved)
+			}
+			due, err := ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			require.True(t, due)
+
+			require.NoError(t, tc.refund(user.Id, 10))
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.False(t, due, "90 is still below the user's threshold")
+
+			// Recovery to exactly 100 must rearm before the next charge, even
+			// without a batch flush or an intervening reminder check.
+			require.NoError(t, tc.refund(user.Id, 10))
+			require.NoError(t, SettleWalletQuota(user.Id, 10, nil))
+			balance, err := GetSettledUserQuota(user.Id)
+			require.NoError(t, err)
+			require.Equal(t, 90, balance)
+			due, err = ClaimWalletQuotaReminder(user.Id, balance < 100)
+			require.NoError(t, err)
+			assert.True(t, due)
 		})
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -97,6 +98,82 @@ func openNativeRouteTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}))
 	return database
+}
+
+func startNativeRouteQuality(t *testing.T, database *gorm.DB) func() {
+	t.Helper()
+	t.Setenv("STATS_QUALITY_ENABLED", "true")
+	require.NoError(t, model.MigrateStatsQuality(database))
+	stop := model.StartStatsQuality()
+	t.Cleanup(stop)
+	return stop
+}
+
+func TestStatsQualityHTTPReplyPluginStop(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypeSQLite))
+	db := setupTaskBillingDatabase(t)
+	stop := startNativeRouteQuality(t, db)
+	previousRatios := ratio_setting.ModelRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-4o":1}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios)) })
+	plugin, err := pluginruntime.DefaultRegistry.Register(wsPlugin, pluginruntime.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pluginruntime.DefaultRegistry.Unregister(plugin.Meta.Key) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[{"id":"stop","name":"Stop","plugin":"rp-ws","enabled":true,"global":true}]`}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := io.ReadAll(r.Body)
+		if gjson.GetBytes(body, "input").Str == "violation" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"message":"Content violates usage guidelines","type":"forbidden"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","status":"completed","model":"gpt-4o","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"stopword"}]}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}`)
+	}))
+	defer server.Close()
+	user := model.User{Username: "reply-user", Group: "default", Quota: 1_000_000}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: strings.Repeat("x", 48), Name: "reply", RemainQuota: user.Quota, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	channel := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "reply", Key: "test", BaseURL: &server.URL, Status: common.ChannelStatusEnabled, Models: "gpt-4o", Group: "default"}
+	require.NoError(t, db.Create(&channel).Error)
+	for _, tc := range []struct {
+		input string
+		code  types.ErrorCode
+	}{
+		{"reply-stop", types.ErrorCodeResponseRejected},
+		{"violation", types.ErrorCodeViolationFeeGrokCSAM},
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"`+tc.input+`"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(common.RequestIdKey, tc.input)
+		common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, user.Group)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, user.Group)
+		common.SetContextKey(c, constant.ContextKeyUserQuota, user.Quota)
+		common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+		common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
+		require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, "gpt-4o"))
+		Relay(c, types.RelayFormatOpenAIResponses)
+		require.Equal(t, string(tc.code), gjson.Get(recorder.Body.String(), "error.code").Str, recorder.Body.String())
+	}
+	stop()
+	var rows []model.StatsQualityEvent
+	require.NoError(t, db.Order("request_id, attempt").Find(&rows).Error)
+	require.Len(t, rows, 4)
+	assert.Equal(t, "rejected", rows[0].Outcome)
+	assert.Zero(t, rows[0].OutputTokens)
+	assert.Equal(t, "success", rows[1].Outcome)
+	assert.Equal(t, int64(5), rows[1].OutputTokens)
+	assert.Equal(t, "rejected", rows[2].Outcome)
+	assert.Equal(t, "rejected", rows[3].Outcome, "the upstream 403 carries a violation marker")
 }
 
 func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
@@ -176,6 +253,8 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 
 	submitRecorder := httptest.NewRecorder()
 	submitContext, _ := gin.CreateTestContext(submitRecorder)
+	stopQuality := startNativeRouteQuality(t, database)
+	submitContext.Set(common.RequestIdKey, "kling-credit")
 	submitContext.Request = httptest.NewRequest(
 		http.MethodPost,
 		"/kling/v1/videos/text2video",
@@ -253,6 +332,15 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 	var settledUser model.User
 	require.NoError(t, database.First(&settledUser, 7).Error)
 	assert.Equal(t, 999_999, settledUser.Quota)
+	stopQuality()
+	var quality []model.StatsQualityEvent
+	require.NoError(t, database.Order("attempt").Find(&quality).Error)
+	require.Len(t, quality, 2)
+	for _, event := range quality {
+		assert.Equal(t, "success", event.Outcome)
+		assert.False(t, event.IsStream)
+		assert.Zero(t, event.OutputTokens, "Kling's one resource credit is not an output token")
+	}
 
 	queryBinding, found := generation.LookupDeclaredRoute(http.MethodGet, "/kling/v1/videos/text2video/:task_id")
 	require.True(t, found)
@@ -384,11 +472,13 @@ func TestDoubaoRelayedImageStreamSettlement(t *testing.T) {
 		{"insert_fails", image, 10_000},
 	} {
 		t.Run(tc.prompt, func(t *testing.T) {
+			stopQuality := startNativeRouteQuality(t, database)
 			require.NoError(t, database.Model(&model.User{}).Where("id = ?", 7).Update("quota", 1_000_000).Error)
 			require.NoError(t, database.Where("type = ?", model.LogTypeConsume).Delete(&model.Log{}).Error)
 			failTaskInsert.Store(tc.prompt == "insert_fails")
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
+			c.Set(common.RequestIdKey, tc.prompt)
 			c.Request = httptest.NewRequest(http.MethodPost, "/api/v3/images/generations", strings.NewReader(`{"model":"`+seedream+`","prompt":"`+tc.prompt+`","stream":true,`+
 				`"sequential_image_generation":"auto","sequential_image_generation_options":{"max_images":3}}`))
 			c.Request.Header.Set("Content-Type", "application/json")
@@ -433,6 +523,15 @@ func TestDoubaoRelayedImageStreamSettlement(t *testing.T) {
 			require.NoError(t, database.Where("type = ?", model.LogTypeConsume).Find(&consumeLogs).Error)
 			require.Len(t, consumeLogs, 1)
 			assert.Equal(t, tc.wantQuota, consumeLogs[0].Quota)
+			stopQuality()
+			var quality []model.StatsQualityEvent
+			require.NoError(t, database.Where("request_id = ?", tc.prompt).Order("attempt").Find(&quality).Error)
+			require.Len(t, quality, 2)
+			for _, event := range quality {
+				assert.True(t, event.IsStream)
+				assert.Nil(t, event.TTFTMS)
+			}
+			assert.False(t, relayInfo.IsStream, "the submission remains non-streaming")
 		})
 	}
 }
