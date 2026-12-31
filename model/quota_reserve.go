@@ -197,21 +197,21 @@ func RefundUserQuotaReservation(id int, quota int) error {
 	if quota == 0 {
 		return nil
 	}
-	if !common.RedisEnabled {
-		return increaseUserQuota(DB, id, quota)
-	}
-	if common.BatchUpdateEnabled {
+	if common.RedisEnabled && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
 	} else if err := increaseUserQuota(DB, id, quota); err != nil {
 		return err
 	}
-	result, err := cacheApplyUserQuotaDelta(id, int64(quota))
-	if err != nil {
-		return err
+	if common.RedisEnabled {
+		result, err := cacheApplyUserQuotaDelta(id, int64(quota))
+		if err != nil {
+			return err
+		}
+		if result != cacheQuotaOK && common.BatchUpdateEnabled {
+			return errors.New("user quota refund is pending persistence and cache is unavailable")
+		}
 	}
-	if result != cacheQuotaOK && common.BatchUpdateEnabled {
-		return errors.New("user quota refund is pending persistence and cache is unavailable")
-	}
+	rearmWalletQuotaReminderIfRecovered(id)
 	return nil
 }
 

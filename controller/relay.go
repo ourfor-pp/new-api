@@ -914,11 +914,20 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 			logger.LogWarn(c, common.LogText("task plugin route %s %s declares retainResult: false but returned an asynchronous result; retaining task %s", pinned.Route.Method, pinned.Route.Path, task.TaskID))
 		}
 	}
+	session, _ := relayInfo.Billing.(*service.BillingSession)
+	if task.Status == model.TaskStatusFailure && result.Quota == 0 && session != nil {
+		session.PrepareFailedTaskRefund(task)
+	}
 	perfmetrics.PrepareQualityTask(c, task, relayInfo)
 	diagnostics.insertStart(task)
 	if insertErr := task.InsertWithContext(c.Request.Context(), insertOmits...); insertErr != nil {
 		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
+		if errors.Is(insertErr, model.ErrSettlementCommitUnknown) {
+			durable = true
+			diagnostics.failed("insert", "database_error", taskErr, true)
+			return nil, taskErr
+		}
 		diagnostics.failed("insert", "database_error", taskErr, false)
 		// The client of a relayed event stream already holds the vendor's
 		// work, so it is settled and logged without a task row.
@@ -942,8 +951,14 @@ func executeTaskSubmissionAttempt(c *gin.Context, relayInfo *relaycommon.RelayIn
 	diagnostics.durable(task)
 	diagnostics.settleStart(task, result.Quota)
 
-	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
+	var settleErr error
+	if task.RefundPending {
+		settleErr = session.SettleFailedTask(task)
+	} else {
+		settleErr = service.SettleBilling(c, relayInfo, result.Quota)
+	}
+	if settleErr != nil {
+		common.SysError(common.LogText("settle task billing error for task %d: %s", task.ID, settleErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
 		diagnostics.failed("settle", "billing_error", taskErr, true)
 		return nil, taskErr

@@ -108,12 +108,18 @@ func SettleWalletQuota(userID, delta int, token *SettlementToken) error {
 	if delta < -common.MaxWalletQuota {
 		return ErrWalletQuotaLimitExceeded
 	}
-	return settleQuota(int64(delta), token, userID, nil)
+	if err := settleQuota(int64(delta), token, userID, nil, nil); err != nil {
+		return err
+	}
+	if delta < 0 {
+		rearmWalletQuotaReminderIfRecovered(userID)
+	}
+	return nil
 }
 
 // settleQuota applies the funding adjustment (a wallet or a subscription)
 // and the token adjustment together. A positive delta is a charge.
-func settleQuota(delta int64, token *SettlementToken, walletID int, subscription func(*gorm.DB) error) error {
+func settleQuota(delta int64, token *SettlementToken, walletID int, refund *Task, subscription func(*gorm.DB) error) error {
 	if token != nil && (token.ID <= 0 || delta < -common.MaxQuota || delta > common.MaxQuota) {
 		return errors.New("invalid token settlement")
 	}
@@ -129,7 +135,7 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 	}
 	// Keep batch mode on the existing queues. An instance owns only its
 	// own queue and must never reconstruct a Redis balance from that queue.
-	if common.BatchUpdateEnabled {
+	if common.BatchUpdateEnabled && refund == nil {
 		if subscription == nil {
 			addNewRecord(BatchUpdateTypeUserQuota, walletID, -int(delta))
 			if err := cacheDecrUserQuota(walletID, delta); err != nil {
@@ -155,6 +161,20 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 	for attempt := range 2 {
 		tokenWriteFailed := false
 		err := settlementTransaction(func(tx *gorm.DB) error {
+			if refund != nil {
+				// Claim the reservation in the very same transaction as both credits.
+				// A stale retry, including after a lost COMMIT response, changes nothing.
+				claim := tx.Model(&Task{}).
+					Where("id = ? AND user_id = ? AND status = ? AND refund_pending = ? AND quota = ?",
+						refund.ID, refund.UserId, TaskStatusFailure, true, refund.Quota).
+					Updates(map[string]any{"refund_pending": false, "quota": 0})
+				if claim.Error != nil {
+					return claim.Error
+				}
+				if claim.RowsAffected == 0 {
+					return errRefundNotPending
+				}
+			}
 			var err error
 			switch {
 			case subscription != nil:
@@ -206,4 +226,105 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 		}
 	}
 	return nil
+}
+
+var errRefundNotPending = errors.New("task refund is no longer pending")
+
+// RefundPendingTask returns a durable, direct-write reservation. The pending
+// bit and quota are cleared only when both funding and token writes commit.
+func RefundPendingTask(task *Task) error {
+	if !task.RefundPending {
+		return nil
+	}
+	if task.ID <= 0 || task.Status != TaskStatusFailure || task.Quota <= 0 || task.Quota > common.MaxQuota {
+		return errors.New("invalid pending task refund")
+	}
+	var token *SettlementToken
+	if id := task.PrivateData.TokenId; id > 0 {
+		token = &SettlementToken{ID: id}
+		if common.RedisEnabled {
+			var row Token
+			if err := DB.Unscoped().Select("id", "key").Where("id = ? AND user_id = ?", id, task.UserId).Take(&row).Error; err != nil {
+				return err
+			}
+			token.Key = row.Key
+		}
+	}
+	delta := -int64(task.Quota)
+	walletID := task.UserId
+	var subscription func(*gorm.DB) error
+	switch task.PrivateData.BillingSource {
+	case "wallet":
+	case "subscription":
+		walletID = 0
+		subscription = func(tx *gorm.DB) error {
+			billing := task.PrivateData.BillingContext
+			if billing == nil || billing.SubscriptionRequestID == "" {
+				return errors.New("missing subscription reservation")
+			}
+			var record SubscriptionPreConsumeRecord
+			err := lockForUpdate(tx).Where("request_id = ? AND user_id = ? AND user_subscription_id = ?",
+				billing.SubscriptionRequestID, task.UserId, task.PrivateData.SubscriptionId).Take(&record).Error
+			// Old request records are pruned. The task still owns the refund.
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if record.Status == "refunded" {
+				return nil
+			}
+			if record.Id != 0 {
+				if err := tx.Model(&record).Update("status", "refunded").Error; err != nil {
+					return err
+				}
+			}
+			// A reset has already removed the old reservation. Do not credit
+			// it against usage in a later period, but still restore the token.
+			var sub UserSubscription
+			if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", task.PrivateData.SubscriptionId, task.UserId).Take(&sub).Error; err != nil {
+				return err
+			}
+			if sub.LastResetTime != billing.SubscriptionResetTime {
+				return nil
+			}
+			return tx.Model(&sub).Update("amount_used", max(0, sub.AmountUsed+delta)).Error
+		}
+	default:
+		return errors.New("unknown pending task funding source")
+	}
+	err := settleQuota(delta, token, walletID, task, subscription)
+	if errors.Is(err, errRefundNotPending) {
+		// A missing or edited row is not proof of a successful refund.
+		var saved Task
+		if err := DB.Select("id").Where("id = ? AND user_id = ? AND status = ? AND refund_pending = ? AND quota = 0",
+			task.ID, task.UserId, TaskStatusFailure, false).Take(&saved).Error; err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if walletID > 0 {
+		rearmWalletQuotaReminderIfRecovered(walletID)
+	}
+	task.RefundPending = false
+	task.Quota = 0
+	return nil
+}
+
+// RetryPendingTaskRefunds also recovers a worker exit between insertion and
+// settlement. Paging by id prevents a damaged record from starving later ones.
+func RetryPendingTaskRefunds(ctx context.Context) error {
+	var tasks []Task
+	return DB.WithContext(ctx).Select("id", "status", "quota", "user_id", "private_data", "refund_pending").
+		Where("refund_pending = ? AND status = ?", true, TaskStatusFailure).
+		FindInBatches(&tasks, 100, func(_ *gorm.DB, _ int) error {
+			for i := range tasks {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				task := &tasks[i]
+				if err := RefundPendingTask(task); err != nil {
+					common.SysError(common.LogText("failed to refund pending task %d: %s", task.ID, err))
+				}
+			}
+			return nil
+		}).Error
 }

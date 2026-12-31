@@ -686,6 +686,98 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 	}
 }
 
+func TestImmediateTaskSettlementRecoversRolledBackRefund(t *testing.T) {
+	for _, scenario := range []string{"wallet_only", "subscription_only", "subscription_reset"} {
+		t.Run(scenario, func(t *testing.T) {
+			pref := scenario
+			if scenario == "subscription_reset" {
+				pref = "subscription_only"
+			}
+			db := setupTaskBillingDatabase(t)
+			user := model.User{Username: "held", AffCode: "held", Quota: 1000, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Name: "held", Key: "held-test-key", RemainQuota: 1000, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			var sub model.UserSubscription
+			if pref == "subscription_only" {
+				plan := model.SubscriptionPlan{Title: "test", DurationUnit: model.SubscriptionDurationDay, DurationValue: 1,
+					TotalAmount: 1000, QuotaResetPeriod: model.SubscriptionResetNever, Enabled: true}
+				require.NoError(t, db.Create(&plan).Error)
+				now := model.GetDBTimestamp()
+				sub = model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 1000, AmountUsed: 20,
+					StartTime: now, EndTime: now + 3600, Status: "active"}
+				require.NoError(t, db.Create(&sub).Error)
+			}
+			c := taskSubmissionTestContext()
+			info := taskSubmissionRelayInfo(nil)
+			info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
+			info.ForcePreConsume = true
+			info.RequestId = "failed-submit-" + pref
+			info.UserSetting.BillingPreference = pref
+			info.UserSetting.QuotaWarningEnabled = common.GetPointer(false)
+			_, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				require.Nil(t, service.PreConsumeBilling(c, 100, info))
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-token-credit", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Model.(*model.Token); ok {
+						tx.AddError(errors.New("token write failed"))
+					}
+				}))
+				return &relay.TaskSubmitResult{UpstreamTaskID: "failed", Platform: "plugin", Quota: 0,
+					Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "provider declined"}}, nil
+			})
+			require.NotNil(t, taskErr)
+			require.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+			require.NoError(t, db.Callback().Update().Remove("test:fail-token-credit"))
+			var held model.Task
+			require.NoError(t, db.First(&held).Error)
+			require.True(t, held.RefundPending)
+			assert.Equal(t, 100, held.Quota)
+			assert.EqualValues(t, model.TaskStatusFailure, held.Status)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 900, token.RemainQuota)
+			if sub.Id != 0 {
+				require.NoError(t, db.First(&sub, sub.Id).Error)
+				assert.EqualValues(t, 120, sub.AmountUsed)
+			} else {
+				require.NoError(t, db.First(&user, user.Id).Error)
+				assert.Equal(t, 900, user.Quota)
+			}
+
+			wantUsed := int64(20)
+			if scenario == "subscription_reset" {
+				wantUsed = 45
+				require.NoError(t, db.Model(&sub).Updates(map[string]any{"last_reset_time": model.GetDBTimestamp(), "amount_used": wantUsed}).Error)
+			}
+
+			// Poll using only persisted state, then replay a concurrent stale copy.
+			oldFactory := service.GetTaskAdaptorFunc
+			service.GetTaskAdaptorFunc = func(constant.TaskPlatform) service.TaskPollingAdaptor { return nil }
+			t.Cleanup(func() { service.GetTaskAdaptorFunc = oldFactory })
+			service.RunTaskPollingOnce(t.Context(), nil)
+			var done model.Task
+			require.NoError(t, db.First(&done, held.ID).Error)
+			require.False(t, done.RefundPending)
+			assert.Zero(t, done.Quota)
+			require.NoError(t, model.RefundPendingTask(&held))
+			info.Billing.Refund(c)
+			require.NoError(t, info.Billing.Settle(0))
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 1000, token.RemainQuota)
+			assert.Zero(t, token.UsedQuota)
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, 1000, user.Quota)
+			assert.Zero(t, user.UsedQuota)
+			if sub.Id != 0 {
+				require.NoError(t, db.First(&sub, sub.Id).Error)
+				assert.Equal(t, wantUsed, sub.AmountUsed)
+				var record model.SubscriptionPreConsumeRecord
+				require.NoError(t, db.Where("request_id = ?", info.RequestId).First(&record).Error)
+				assert.Equal(t, "refunded", record.Status)
+			}
+		})
+	}
+}
+
 func TestStatsQualityTaskRetryWithoutChannel(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypeSQLite))

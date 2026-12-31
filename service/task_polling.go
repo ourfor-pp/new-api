@@ -177,6 +177,9 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 	}
 
 	common.SysLog(common.LogText("task progress polling started"))
+	if err := model.RetryPendingTaskRefunds(ctx); err != nil {
+		common.SysError(common.LogText("failed to load pending task refunds: %s", err))
+	}
 	sweepTimedOutTasks(ctx)
 	allTasks := model.GetAllUnFinishSyncTasks(constant.TaskQueryLimit)
 	summary.UnfinishedTasks = len(allTasks)

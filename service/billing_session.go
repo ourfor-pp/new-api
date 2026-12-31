@@ -83,6 +83,45 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	return nil
 }
 
+// PrepareFailedTaskRefund records only direct reservations. Batch debits may
+// live solely in memory, so they must never be replayed from a database row.
+func (s *BillingSession) PrepareFailedTaskRefund(task *model.Task) {
+	if common.BatchUpdateEnabled || s.relayInfo.RealtimeCommitUnknown || s.GetPreConsumedQuota() <= 0 {
+		return
+	}
+	task.Quota = s.GetPreConsumedQuota()
+	task.RefundPending = true
+	if s.relayInfo.IsPlayground {
+		task.PrivateData.TokenId = 0
+	}
+	if sub, ok := s.funding.(*SubscriptionFunding); ok {
+		task.PrivateData.BillingContext.SubscriptionResetTime = sub.lastResetTime
+		task.PrivateData.BillingContext.SubscriptionRequestID = sub.requestId
+	}
+}
+
+// SettleFailedTask transfers refund ownership to the durable task. A rolled
+// back or uncertain write is retried only via the task's conditional update.
+func (s *BillingSession) SettleFailedTask(task *model.Task) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settled || s.refunded {
+		return nil
+	}
+	if s.commitErr != nil {
+		return s.commitErr
+	}
+	if !task.RefundPending || task.Quota != s.GetPreConsumedQuota() || task.UserId != s.relayInfo.UserId {
+		return errors.New("task refund does not match reservation")
+	}
+	s.refunded = true
+	s.refundErr = model.RefundPendingTask(task)
+	if s.refundErr == nil && s.relayInfo.BillingSource == BillingSourceSubscription {
+		s.relayInfo.SubscriptionPostDelta -= int64(s.GetPreConsumedQuota())
+	}
+	return s.refundErr
+}
+
 // Refund 退还所有预扣费，幂等安全，异步执行。
 func (s *BillingSession) Refund(c *gin.Context) {
 	_ = s.refund(c, false)
