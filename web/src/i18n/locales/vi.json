@@ -6625,6 +6625,7 @@
     "The administrator has not configured a privacy policy yet.": "Quản trị viên chưa cấu hình chính sách bảo mật.",
     "The administrator has not configured a user agreement yet.": "Quản trị viên chưa cấu hình thỏa thuận người dùng.",
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "Quản trị viên chưa cấu hình bất kỳ nội dung giới thiệu nào. Bạn có thể thiết lập nó trong trang cài đặt, hỗ trợ HTML hoặc URL.",
+    "The API key quota changed. Reopen the editor and try again.": "Hạn mức của khóa API đã thay đổi. Hãy mở lại trình chỉnh sửa và thử lại.",
     "The API key used for the requests": "Khóa API được dùng cho các yêu cầu",
     "The authenticator code is incorrect.": "Mã xác thực không chính xác.",
     "The binding will complete automatically after authorization": "Việc liên kết sẽ hoàn tất tự động sau khi ủy quyền",

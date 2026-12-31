@@ -557,6 +557,106 @@ func TestUpdateTokenMasksKeyInResponse(t *testing.T) {
 	}
 }
 
+func TestUpdateTokenQuotaWhileEditing(t *testing.T) {
+	const conflict = "The API key quota changed. Reopen the editor and try again."
+	for _, tc := range []struct {
+		name          string
+		fields        map[string]any
+		wantQuota     int
+		wantUnlimited bool
+		wantError     string
+	}{
+		{
+			name:      "rename keeps the consumption after opening",
+			fields:    map[string]any{"preserve_quota": true, "unlimited_quota": true},
+			wantQuota: 80,
+		},
+		{
+			name:   "explicit zero uses the current snapshot",
+			fields: map[string]any{"expected_remain_quota": 80, "expected_unlimited_quota": false, "remain_quota": 0},
+		},
+		{
+			name: "enable unlimited from the current snapshot",
+			fields: map[string]any{
+				"expected_remain_quota": 80, "expected_unlimited_quota": false,
+				"unlimited_quota": true, "remain_quota": 0,
+			},
+			wantUnlimited: true,
+		},
+		{
+			name:      "changed balance rejects the whole edit",
+			fields:    map[string]any{"expected_remain_quota": 100, "expected_unlimited_quota": false},
+			wantQuota: 80, wantError: conflict,
+		},
+		{
+			name:      "changed quota mode rejects the whole edit",
+			fields:    map[string]any{"expected_remain_quota": 80, "expected_unlimited_quota": true},
+			wantQuota: 80, wantError: conflict,
+		},
+		{
+			name:      "partial snapshot is invalid",
+			fields:    map[string]any{"expected_unlimited_quota": false},
+			wantQuota: 80, wantError: "Invalid parameters",
+		},
+		{
+			name:      "preserve and change are mutually exclusive",
+			fields:    map[string]any{"preserve_quota": true, "expected_remain_quota": 80, "expected_unlimited_quota": false},
+			wantQuota: 80, wantError: "Invalid parameters",
+		},
+		{name: "legacy update still sets remaining quota", wantQuota: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTokenControllerTestDB(t)
+			token := seedToken(t, db, 1, "original", "quota-edit-fixture")
+			require.NoError(t, db.Model(token).Updates(map[string]any{
+				"remain_quota": 80, "used_quota": 20, "unlimited_quota": false,
+			}).Error)
+			body := map[string]any{
+				"id": token.Id, "name": "renamed", "expired_time": -1, "remain_quota": 100, "unlimited_quota": false,
+			}
+			maps.Copy(body, tc.fields)
+			ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
+			UpdateToken(ctx)
+			response := decodeAPIResponse(t, recorder)
+			require.Equal(t, tc.wantError == "", response.Success, response.Message)
+			assert.Equal(t, tc.wantError, response.Message)
+			assert.NotContains(t, recorder.Body.String(), token.Key)
+			var saved model.Token
+			require.NoError(t, db.First(&saved, token.Id).Error)
+			assert.Equal(t, tc.wantQuota, saved.RemainQuota)
+			assert.Equal(t, tc.wantUnlimited, saved.UnlimitedQuota)
+			assert.Equal(t, 20, saved.UsedQuota)
+			if tc.wantError != "" {
+				assert.Equal(t, "original", saved.Name)
+				return
+			}
+			assert.Equal(t, "renamed", saved.Name)
+			var returned model.Token
+			require.NoError(t, common.Unmarshal(response.Data, &returned))
+			assert.Equal(t, saved.RemainQuota, returned.RemainQuota)
+			assert.Equal(t, saved.UnlimitedQuota, returned.UnlimitedQuota)
+		})
+	}
+}
+
+func TestUpdateTokenQuotaRequiresOwnership(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 1, "original", "quota-owner-fixture")
+	body := map[string]any{
+		"id": token.Id, "name": "renamed", "remain_quota": 0, "unlimited_quota": false,
+		"expected_remain_quota": token.RemainQuota, "expected_unlimited_quota": token.UnlimitedQuota,
+	}
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 2)
+	UpdateToken(ctx)
+	assert.False(t, decodeAPIResponse(t, recorder).Success)
+	assert.NotContains(t, recorder.Body.String(), token.Key)
+	var saved model.Token
+	require.NoError(t, db.First(&saved, token.Id).Error)
+	assert.Equal(t, token.Name, saved.Name)
+	assert.Equal(t, token.RemainQuota, saved.RemainQuota)
+	assert.Equal(t, token.UnlimitedQuota, saved.UnlimitedQuota)
+}
+
 func TestGetTokenKeyRequiresOwnershipAndReturnsFullKey(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	token := seedToken(t, db, 1, "owned-token", "owner1234token5678")
@@ -738,7 +838,8 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 				db, _ := newAuditTestDatabase(t, database.name, dsn)
 				model.DB = db
 				common.SetDatabaseTypes(database.typ, database.typ)
-				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}))
+				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}, &model.Option{}))
+				require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
 				// Initialize production column quoting as well as the existing audit table.
 				require.NoError(t, model.InitLogDB())
 				if separateLog {

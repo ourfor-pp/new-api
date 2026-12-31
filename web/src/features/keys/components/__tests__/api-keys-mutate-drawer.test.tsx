@@ -86,7 +86,7 @@ function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
   }
 }
 
-async function renderCreateDrawer(): Promise<void> {
+async function renderDrawer(currentRow?: ApiKey): Promise<void> {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -127,7 +127,11 @@ async function renderCreateDrawer(): Promise<void> {
     <QueryClientProvider client={queryClient}>
       <I18nextProvider i18n={i18n}>
         <ApiKeysProvider>
-          <ApiKeysMutateDrawer open onOpenChange={() => undefined} />
+          <ApiKeysMutateDrawer
+            open
+            currentRow={currentRow}
+            onOpenChange={() => undefined}
+          />
         </ApiKeysProvider>
       </I18nextProvider>
     </QueryClientProvider>
@@ -209,7 +213,7 @@ describe('API keys mutate drawer Auto group integration', () => {
   test('inherits the root Auto order and sends an empty override for every batch-created key', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
     installApiFixtures(createdPayloads)
-    await renderCreateDrawer()
+    await renderDrawer()
 
     const groupTrigger = getControlByLabel('Group')
     expect(groupTrigger.textContent?.includes('auto')).toBe(true)
@@ -242,7 +246,7 @@ describe('API keys mutate drawer Auto group integration', () => {
   test('preserves an unsaved custom order and mode after Auto to ordinary to Auto changes', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
     installApiFixtures(createdPayloads)
-    await renderCreateDrawer()
+    await renderDrawer()
 
     const autoOrderControl = getControlByLabel('Auto group order')
     const addGroupTrigger = autoOrderControl.querySelector<HTMLButtonElement>(
@@ -279,6 +283,72 @@ describe('API keys mutate drawer Auto group integration', () => {
     await waitFor(() => expect(createdPayloads).toHaveLength(1))
     expect(createdPayloads[0]?.auto_groups).toEqual(['vip'])
   })
+})
+
+describe('API key quota updates', () => {
+  test.each(['name', 'amount', 'unlimited'] as const)(
+    'saving a changed %s uses the quota from when the editor opened',
+    async (change) => {
+      installApiFixtures([])
+      const detail: ApiKey = {
+        id: 3,
+        name: 'limited',
+        key: '',
+        status: 1,
+        remain_quota: 500000,
+        used_quota: 0,
+        unlimited_quota: false,
+        expired_time: -1,
+        created_time: 1,
+        accessed_time: 0,
+        group: 'default',
+        auto_groups: [],
+        cross_group_retry: false,
+        model_limits_enabled: false,
+        model_limits: '',
+        allow_ips: '',
+        allow_user_quota_query: true,
+      }
+      const getFixture = apiClient.get
+      apiClient.get = (url) =>
+        url === '/api/token/3'
+          ? Promise.resolve({ data: { success: true, data: detail } })
+          : getFixture(url)
+      const put = vi
+        .spyOn(api, 'put')
+        .mockResolvedValue({ data: { success: true } })
+      await renderDrawer({ ...detail, remain_quota: 600000 })
+      await act(async () => {
+        renderedDrawer?.queryClient.setQueryData(['api-key', detail.id], {
+          success: true,
+          data: { ...detail, remain_quota: 400000 },
+        })
+      })
+
+      if (change === 'name') changeInput(getControlByLabel('Name'), 'renamed')
+      if (change === 'amount') {
+        changeInput(screen.getByRole('spinbutton', { name: /Quota/ }), '0')
+      }
+      if (change === 'unlimited') {
+        fireEvent.click(screen.getByRole('switch', { name: 'Unlimited Quota' }))
+      }
+      fireEvent.click(findButton('Save changes', true))
+      await waitFor(() => expect(put).toHaveBeenCalled())
+      const payload = put.mock.calls[0][1]
+      if (change === 'name') {
+        expect(payload).toMatchObject({ name: 'renamed', preserve_quota: true })
+        expect(payload).not.toHaveProperty('expected_remain_quota')
+      } else {
+        expect(payload).toMatchObject({
+          expected_remain_quota: 500000,
+          expected_unlimited_quota: false,
+          remain_quota: 0,
+          unlimited_quota: change === 'unlimited',
+        })
+        expect(payload).not.toHaveProperty('preserve_quota')
+      }
+    }
+  )
 })
 
 describe('API key expiry across editing sessions', () => {
@@ -388,7 +458,7 @@ describe('API key expiry across editing sessions', () => {
     async (action) => {
       const payloads: Array<Record<string, unknown>> = []
       installApiFixtures(payloads)
-      await renderCreateDrawer()
+      await renderDrawer()
       changeInput(getControlByLabel('Name'), 'no-expiry')
       fireEvent.click(screen.getByRole('button', { name: '1 Month' }))
       expect(screen.getByLabelText('Time')).toBeEnabled()
@@ -408,7 +478,7 @@ describe('API keys mutate drawer user quota query switch', () => {
   test('sends false for a new key after the switch, which starts on, is turned off', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
     installApiFixtures(createdPayloads)
-    await renderCreateDrawer()
+    await renderDrawer()
 
     fireEvent.click(findButton('Advanced Settings', true))
     const quotaQuerySwitch = await screen.findByRole('switch', {

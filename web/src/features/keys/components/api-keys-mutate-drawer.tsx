@@ -19,8 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, KeyRound, Settings2, WalletCards } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
-import { useForm, type SubmitErrorHandler } from 'react-hook-form'
+import { useEffect, useMemo, useState, type SyntheticEvent } from 'react'
+import { useForm, useWatch, type SubmitErrorHandler } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -113,9 +113,6 @@ export function ApiKeysMutateDrawer({
   const { status, loading: statusLoading } = useStatus()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [initializedTarget, setInitializedTarget] = useState<string | null>(
-    null
-  )
   const defaultUseAutoGroup = status?.default_use_auto_group === true
 
   // Fetch models
@@ -200,10 +197,21 @@ export function ApiKeysMutateDrawer({
     [t, maxAutoGroups]
   )
 
-  const form = useForm<ApiKeyFormValues>({
+  const form = useForm<
+    ApiKeyFormValues & {
+      initializedTarget?: string
+      originalRemainQuota?: number
+    }
+  >({
     resolver: zodResolver(schema),
     defaultValues: getApiKeyFormDefaultValues(defaultUseAutoGroup),
   })
+  const [selectedGroup, autoGroupsMode, unlimitedQuota] = useWatch({
+    control: form.control,
+    name: ['group', 'auto_groups_mode', 'unlimited_quota'],
+  })
+  const defaults = form.formState.defaultValues
+  const initializedTarget = defaults?.initializedTarget
 
   // Load existing data when updating
   useEffect(() => {
@@ -211,7 +219,6 @@ export function ApiKeysMutateDrawer({
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
-      setInitializedTarget(null)
       return
     }
     if (
@@ -229,20 +236,22 @@ export function ApiKeysMutateDrawer({
     if (initializedTarget === target) return
     if (isUpdate && currentRow) {
       if (apiKeyData?.success && apiKeyData.data) {
-        form.reset(
-          transformApiKeyToFormDefaults(
+        // A background refetch must not advance the snapshot the user edited.
+        form.reset({
+          ...transformApiKeyToFormDefaults(
             apiKeyData.data,
             availableAutoGroupNames,
             maxAutoGroups
-          )
-        )
-        setInitializedTarget(target)
+          ),
+          initializedTarget: target,
+          originalRemainQuota: apiKeyData.data.remain_quota,
+        })
       }
     } else {
-      form.reset(
-        getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
-      )
-      setInitializedTarget(target)
+      form.reset({
+        ...getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto),
+        initializedTarget: target,
+      })
     }
   }, [
     open,
@@ -267,7 +276,6 @@ export function ApiKeysMutateDrawer({
   const formTarget =
     isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
   const isFormInitialized = initializedTarget === formTarget
-  const selectedGroup = form.watch('group')
 
   // Correct group after groups load: if the form value is not in available groups, fall back
   useEffect(() => {
@@ -293,9 +301,26 @@ export function ApiKeysMutateDrawer({
       const basePayload = transformFormDataToPayload(data)
 
       if (isUpdate && currentRow) {
+        if (
+          !isFormInitialized ||
+          defaults?.originalRemainQuota === undefined ||
+          defaults.unlimited_quota === undefined
+        ) {
+          return
+        }
+        const quotaChanged =
+          data.unlimited_quota !== defaults.unlimited_quota ||
+          (!data.unlimited_quota &&
+            data.remain_quota_dollars !== defaults.remain_quota_dollars)
         const result = await updateApiKey({
           ...basePayload,
           id: currentRow.id,
+          ...(quotaChanged
+            ? {
+                expected_remain_quota: defaults.originalRemainQuota,
+                expected_unlimited_quota: defaults.unlimited_quota,
+              }
+            : { preserve_quota: true }),
         })
         if (result.success) {
           toast.success(t(SUCCESS_MESSAGES.API_KEY_UPDATED))
@@ -345,6 +370,8 @@ export function ApiKeysMutateDrawer({
   const onInvalid: SubmitErrorHandler<ApiKeyFormValues> = () => {
     toast.error(t('Please fix the highlighted fields before saving'))
   }
+  const submitForm = (event: SyntheticEvent) =>
+    form.handleSubmit(onSubmit, onInvalid)(event)
 
   const handleSetExpiry = (months: number, days: number, hours: number) => {
     if (months === 0 && days === 0 && hours === 0) {
@@ -367,8 +394,6 @@ export function ApiKeysMutateDrawer({
   const quotaPlaceholder = tokensOnly
     ? t('Enter quota in tokens')
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
-  const autoGroupsMode = form.watch('auto_groups_mode')
-  const unlimitedQuota = form.watch('unlimited_quota')
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -388,7 +413,7 @@ export function ApiKeysMutateDrawer({
         <Form {...form}>
           <form
             id='api-key-form'
-            onSubmit={form.handleSubmit(onSubmit, onInvalid)}
+            onSubmit={submitForm}
             aria-busy={!isFormInitialized}
             inert={!isFormInitialized || isSubmitting ? true : undefined}
             className={sideDrawerFormClassName('gap-5')}
@@ -786,7 +811,7 @@ export function ApiKeysMutateDrawer({
           </SheetClose>
           <Button
             type='button'
-            onClick={form.handleSubmit(onSubmit, onInvalid)}
+            onClick={submitForm}
             disabled={!isFormInitialized || isSubmitting}
             className='w-full sm:w-auto'
           >

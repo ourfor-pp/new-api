@@ -6625,6 +6625,7 @@
     "The administrator has not configured a privacy policy yet.": "Администратор ещё не настроил политику конфиденциальности.",
     "The administrator has not configured a user agreement yet.": "Администратор ещё не настроил пользовательское соглашение.",
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "Администратор еще не настроил содержимое раздела «О программе». Вы можете установить его на странице настроек, поддерживается HTML или URL.",
+    "The API key quota changed. Reopen the editor and try again.": "Квота API-ключа изменилась. Откройте редактор заново и повторите попытку.",
     "The API key used for the requests": "API-ключ, использованный для запросов",
     "The authenticator code is incorrect.": "Неверный код аутентификатора.",
     "The binding will complete automatically after authorization": "Привязка завершится автоматически после авторизации",

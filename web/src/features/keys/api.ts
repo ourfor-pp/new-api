@@ -77,9 +77,13 @@ export async function createApiKey(
   return res.data
 }
 
+type QuotaUpdate =
+  | { preserve_quota: true }
+  | { expected_remain_quota: number; expected_unlimited_quota: boolean }
+
 // Update an existing API key
 export async function updateApiKey(
-  data: ApiKeyFormData & { id: number }
+  data: ApiKeyFormData & { id: number } & QuotaUpdate
 ): Promise<ApiResponse<ApiKey>> {
   const res = await api.put('/api/token/', data)
   return res.data

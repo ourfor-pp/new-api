@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -439,7 +440,13 @@ func DeleteToken(c *gin.Context) {
 func UpdateToken(c *gin.Context) {
 	userId := c.GetInt("id")
 	statusOnly := c.Query("status_only")
-	request := tokenRequest{}
+	// Older clients send neither option and replace the quota unconditionally.
+	var request struct {
+		tokenRequest
+		PreserveQuota          bool  `json:"preserve_quota"`
+		ExpectedRemainQuota    *int  `json:"expected_remain_quota"`
+		ExpectedUnlimitedQuota *bool `json:"expected_unlimited_quota"`
+	}
 	err := c.ShouldBindJSON(&request)
 	if err != nil {
 		common.ApiError(c, err)
@@ -454,7 +461,12 @@ func UpdateToken(c *gin.Context) {
 		common.ApiErrorT(c, "Token name is too long")
 		return
 	}
-	if !token.UnlimitedQuota {
+	if (request.ExpectedRemainQuota == nil) != (request.ExpectedUnlimitedQuota == nil) ||
+		(request.PreserveQuota && request.ExpectedRemainQuota != nil) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if !request.PreserveQuota && !token.UnlimitedQuota {
 		if token.RemainQuota < 0 {
 			common.ApiErrorT(c, "Quota value cannot be negative")
 			return
@@ -488,8 +500,10 @@ func UpdateToken(c *gin.Context) {
 		// If you add more fields, please also update token.Update()
 		cleanToken.Name = token.Name
 		cleanToken.ExpiredTime = token.ExpiredTime
-		cleanToken.RemainQuota = token.RemainQuota
-		cleanToken.UnlimitedQuota = token.UnlimitedQuota
+		if !request.PreserveQuota {
+			cleanToken.RemainQuota = token.RemainQuota
+			cleanToken.UnlimitedQuota = token.UnlimitedQuota
+		}
 		cleanToken.ModelLimitsEnabled = token.ModelLimitsEnabled
 		cleanToken.ModelLimits = token.ModelLimits
 		cleanToken.AllowIps = token.AllowIps
@@ -510,7 +524,11 @@ func UpdateToken(c *gin.Context) {
 	if statusOnly != "" {
 		err = cleanToken.SelectUpdate()
 	} else {
-		err = cleanToken.Update()
+		err = cleanToken.UpdateWithQuotaCheck(request.PreserveQuota, request.ExpectedRemainQuota, request.ExpectedUnlimitedQuota)
+		if errors.Is(err, model.ErrTokenQuotaConflict) {
+			common.ApiErrorT(c, "The API key quota changed. Reopen the editor and try again.")
+			return
+		}
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -527,8 +545,8 @@ func UpdateToken(c *gin.Context) {
 		}{
 			{"name", previous.Name != cleanToken.Name},
 			{"expired_time", previous.ExpiredTime != cleanToken.ExpiredTime},
-			{"remain_quota", previous.RemainQuota != cleanToken.RemainQuota},
-			{"unlimited_quota", previous.UnlimitedQuota != cleanToken.UnlimitedQuota},
+			{"remain_quota", !request.PreserveQuota && previous.RemainQuota != cleanToken.RemainQuota},
+			{"unlimited_quota", !request.PreserveQuota && previous.UnlimitedQuota != cleanToken.UnlimitedQuota},
 			{"model_limits_enabled", previous.ModelLimitsEnabled != cleanToken.ModelLimitsEnabled},
 			{"model_limits", previous.ModelLimits != cleanToken.ModelLimits},
 			{"allow_ips", (previous.AllowIps == nil) != (cleanToken.AllowIps == nil) ||

@@ -279,6 +279,7 @@ export const STATIC_I18N_KEYS = [
   'Failed to search API keys',
   'Failed to create API key',
   'Failed to update API key',
+  'The API key quota changed. Reopen the editor and try again.',
   'Failed to delete API key',
   'Failed to delete API keys',
   'Failed to update API key status',

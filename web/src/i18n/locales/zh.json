@@ -6625,6 +6625,7 @@
     "The administrator has not configured a privacy policy yet.": "管理员尚未配置隐私政策。",
     "The administrator has not configured a user agreement yet.": "管理员尚未配置用户协议。",
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "管理员尚未配置任何关于内容。您可以在设置页面中进行设置，支持 HTML 或 URL。",
+    "The API key quota changed. Reopen the editor and try again.": "令牌额度已变化，请重新打开编辑窗口后再试。",
     "The API key used for the requests": "请求所使用的 API 密钥",
     "The authenticator code is incorrect.": "认证器验证码错误。",
     "The binding will complete automatically after authorization": "授权后绑定将自动完成",
